@@ -33,6 +33,11 @@ BLOCKED_ATTACHMENT_SUFFIXES = frozenset("""
     .psc1 .psc2 .msh .msh1 .msh2 .mshxml .msh1xml .msh2xml .website .search-ms .searchconnector-ms
     .library-ms .settingcontent-ms .diagcab .appinstaller .appx .appxbundle .msix .msixbundle .msu
 """.split())
+SAFE_EXTERNAL_OPEN_SUFFIXES = frozenset("""
+    .pdf .png .jpg .jpeg .gif .webp .tif .tiff .bmp .csv .tsv .txt .xy .asc .json .md .log .xlsx .xls
+    .docx .doc .pptx .ppt .cif .xyz .vasp .mol .sdf .pdb .itx .opju .opj .raw .uxd .brml .ras .spc
+    .jdx .dx .fid .mnova .dm3 .dm4 .ser .emi .mrc .zip .7z .tar .gz
+""".split())
 
 
 def local_state_dir():
@@ -163,6 +168,8 @@ def cleanup_attachment_folder(path):
 
 
 class DesktopAPI:
+    _SWITCH_WAIT_SECONDS = 10.0
+
     def __init__(self, server, state, attachment_folder, webview):
         self._server = server
         self._state = state
@@ -211,35 +218,43 @@ class DesktopAPI:
                     db.execute("SELECT count(*) FROM sqlite_master").fetchone()
             except sqlite3.DatabaseError as error:
                 raise ValueError("目标数据目录数据库版本受限或已损坏，无法打开。") from error
-        settings = self._state / DESKTOP_SETTINGS
-        previous_settings = None
-        with suppress(OSError):
-            previous_settings = settings.stat().st_mtime_ns
         command = [sys.executable]
         options = {"creationflags": subprocess.CREATE_NO_WINDOW}
         if getattr(sys, "frozen", False):
             options["env"] = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
         else:
             command.append(str(Path(__file__).resolve()))
+        ready_path = Path(tempfile.mkdtemp(dir=self._attachment_folder)) / "ready.ok"
         launch_error = "无法打开目标数据目录，请检查目录状态。"
+        pending = False
         try:
-            process = subprocess.Popen([*command, "--data-dir", str(resolved), "--save-data-dir"], **options)
-        except OSError as error:
-            raise RuntimeError(launch_error) from error
-        poll = getattr(process, "poll", None)
-        if callable(poll):
-            deadline = monotonic() + 1.5
-            while True:
-                if poll() is not None:
-                    raise RuntimeError(launch_error)
-                with suppress(OSError):
-                    if (settings.stat().st_mtime_ns != previous_settings
-                            and read_desktop_settings(self._state).get("data_dir") == str(resolved)):
-                        break
-                if monotonic() >= deadline:
-                    break
-                sleep(0.05)
-        return {"ok": True, "data_dir": str(resolved)}
+            try:
+                process = subprocess.Popen([*command, "--data-dir", str(resolved), "--save-data-dir",
+                                            "--switch-ready-file", str(ready_path)], **options)
+            except OSError as error:
+                raise RuntimeError(launch_error) from error
+            poll = getattr(process, "poll", None)
+            if callable(poll):
+                deadline = monotonic() + self._SWITCH_WAIT_SECONDS
+                while not ready_path.is_file():
+                    if poll() is not None:
+                        raise RuntimeError(launch_error)
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        pending = True
+                        return {"ok": True, "pending": True, "data_dir": str(resolved)}
+                    sleep(min(0.05, remaining))
+            return {"ok": True, "data_dir": str(resolved)}
+        finally:
+            if not pending:
+                cleanup_attachment_folder(ready_path.parent)
+
+    def _save_data_dir(self):
+        self._state.mkdir(parents=True, exist_ok=True)
+        settings = self._state / DESKTOP_SETTINGS
+        data = {**read_desktop_settings(self._state), "data_dir": str(self._server.store.data.resolve())}
+        with prepare_file_replacement(settings, json.dumps(data, ensure_ascii=False).encode("utf-8")) as part:
+            os.replace(part, settings)
 
     def close_window(self):
         self._require_catalog_page()
@@ -250,11 +265,6 @@ class DesktopAPI:
         self._require_catalog_page()
         if not isinstance(file_id, str) or not file_id or target not in ("default", "lab-plot-toolbox"):
             raise ValueError("请选择有效的附件与打开方式。")
-        toolbox = None
-        if target == "lab-plot-toolbox":
-            toolbox = find_lab_plot_toolbox()
-            if toolbox is None:
-                raise FileNotFoundError("未找到 Lab Plot Toolbox。")
         store = self._server.store
         with store.file_copy_lock:
             source, original, kind = store.file(file_id, include_kind=True)
@@ -267,14 +277,21 @@ class DesktopAPI:
             reserved = (is_reserved(name) or is_reserved(Path(name).stem)) if is_reserved else PureWindowsPath(name).is_reserved()
             if reserved:
                 name = "_" + name
-            if target == "default" and (Path(name).suffix.lower() or name.lower()) in BLOCKED_ATTACHMENT_SUFFIXES:
+            suffix = Path(name).suffix.lower()
+            if (suffix or name.lower()) in BLOCKED_ATTACHMENT_SUFFIXES or name.lower() == "desktop.ini":
                 raise ValueError("该文件类型存在执行风险，无法直接打开，请下载后检查。")
+            toolbox = find_lab_plot_toolbox() if target == "lab-plot-toolbox" else None
+            if target == "lab-plot-toolbox" and toolbox is None:
+                raise FileNotFoundError("未找到 Lab Plot Toolbox。")
             copy = Path(tempfile.mkdtemp(dir=self._attachment_folder)) / name
             shutil.copyfile(source, copy)
             copy.chmod(stat.S_IREAD)
         if toolbox is None:
-            os.startfile(str(copy))
-            return {"ok": True}
+            if suffix in SAFE_EXTERNAL_OPEN_SUFFIXES:
+                os.startfile(str(copy))
+                return {"ok": True}
+            reveal_in_explorer(copy)
+            return {"ok": True, "revealed_only": True, "revealed": str(copy)}
         tool_key = TOOLBOX_TOOLS.get(kind.strip().lower(), "")
         command = [str(toolbox)]
         if tool_key:
@@ -321,7 +338,7 @@ def guard_close(window, api):
     window.events.closing += on_closing
 
 
-def run_desktop(data_dir, profile, port=PORT, save_data_dir=False):
+def run_desktop(data_dir, profile, port=PORT, save_data_dir=False, ready_file=""):
     with make_server(data_dir, port) as server:
         import webview
         from webview.guilib import initialize
@@ -342,13 +359,28 @@ def run_desktop(data_dir, profile, port=PORT, save_data_dir=False):
                                           js_api=api, width=1280, height=850, min_size=(780, 560))
             api._window = window
             guard_close(window, api)
-            if save_data_dir:
-                state = profile.parent
-                state.mkdir(parents=True, exist_ok=True)
-                settings = state / DESKTOP_SETTINGS
-                data = {**read_desktop_settings(state), "data_dir": str(server.store.data.resolve())}
-                with prepare_file_replacement(settings, json.dumps(data, ensure_ascii=False).encode("utf-8")) as part:
-                    os.replace(part, settings)
+            if save_data_dir or ready_file:
+                loaded = False
+                load_lock = threading.Lock()
+
+                def on_loaded():
+                    nonlocal loaded
+                    with load_lock:
+                        if loaded:
+                            return
+                        try:
+                            api._require_catalog_page()
+                        except PermissionError:
+                            return
+                        if save_data_dir:
+                            api._save_data_dir()
+                        if ready_file:
+                            path = Path(ready_file)
+                            with suppress(FileNotFoundError), prepare_file_replacement(path, b"ok") as part:
+                                os.replace(part, path)
+                        loaded = True
+
+                window.events.loaded += on_loaded
             webview.start(gui="edgechromium", private_mode=False, storage_path=str(profile))
         finally:
             try:
@@ -366,6 +398,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, help="Catalog data folder containing experiments.sqlite3 and files")
     parser.add_argument("--port", type=int, default=PORT, help="Local HTTP port (0 chooses a free port)")
     parser.add_argument("--save-data-dir", action="store_true", help="Remember the data folder after opening it")
+    parser.add_argument("--switch-ready-file", default="")
     args = parser.parse_args()
     state = local_state_dir()
     log_path = state / "desktop.log"
@@ -385,7 +418,8 @@ def main():
             if rotation_error:
                 print(f"Could not rotate desktop.log: {rotation_error}")
             try:
-                run_desktop(data_dir, state / "webview", args.port, save_data_dir=args.save_data_dir)
+                run_desktop(data_dir, state / "webview", args.port,
+                            save_data_dir=args.save_data_dir, ready_file=args.switch_ready_file)
             except DataDirInUse as error:
                 print(error)
                 raise

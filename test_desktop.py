@@ -67,13 +67,13 @@ class DesktopTests(unittest.TestCase):
         with patch.object(sys, "argv", ["desktop.py", "--data-dir", str(argument)]), \
                 patch.object(desktop, "run_desktop") as run:
             self.assertEqual(desktop.main(), 0)
-        run.assert_called_once_with(self.root / "catalog", self.state / "webview", 0, save_data_dir=False)
+        run.assert_called_once_with(self.root / "catalog", self.state / "webview", 0, save_data_dir=False, ready_file="")
 
     def test_default_data_dir_is_under_local_app_data(self):
         with patch.object(sys, "argv", ["desktop.py"]), patch.object(desktop, "run_desktop") as run:
             self.assertEqual(desktop.main(), 0)
         self.assertEqual(desktop.PORT, 0)
-        run.assert_called_once_with(self.state / "data", self.state / "webview", 0, save_data_dir=False)
+        run.assert_called_once_with(self.state / "data", self.state / "webview", 0, save_data_dir=False, ready_file="")
 
     def test_saved_directory_reloads_and_explicit_arguments_override_it(self):
         self.state.mkdir(parents=True)
@@ -82,7 +82,7 @@ class DesktopTests(unittest.TestCase):
         prefs.write_text(json.dumps({"data_dir": str(path)}, ensure_ascii=False), encoding="utf-8")
         with patch.object(sys, "argv", ["desktop.py"]), patch.object(desktop, "run_desktop") as run:
             self.assertEqual(desktop.main(), 0)
-        run.assert_called_once_with(path, self.state / "webview", 0, save_data_dir=False)
+        run.assert_called_once_with(path, self.state / "webview", 0, save_data_dir=False, ready_file="")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -90,7 +90,7 @@ class DesktopTests(unittest.TestCase):
         with patch.object(sys, "argv", ["desktop.py", "--data-dir", str(explicit), "--port", str(port)]), \
                 patch.object(desktop, "run_desktop") as run:
             self.assertEqual(desktop.main(), 0)
-        run.assert_called_once_with(explicit, self.state / "webview", port, save_data_dir=False)
+        run.assert_called_once_with(explicit, self.state / "webview", port, save_data_dir=False, ready_file="")
         self.assertEqual(json.loads(prefs.read_text(encoding="utf-8")), {"data_dir": str(path)})
         path.write_text("This path is a file", encoding="utf-8")
         self.assertEqual(desktop.saved_data_dir(self.state), self.state / "data")
@@ -222,16 +222,22 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(list(path.iterdir()), [path / DataDirLock.FILENAME])
             with DataDirLock(path):
                 pass
-            launch.assert_called_once_with(
-                [sys.executable, str(Path(desktop.__file__).resolve()), "--data-dir", str(path), "--save-data-dir"],
-                creationflags=subprocess.CREATE_NO_WINDOW)
+            args = launch.call_args.args[0]
+            self.assertEqual(args[:-1], [sys.executable, str(Path(desktop.__file__).resolve()), "--data-dir", str(path),
+                                         "--save-data-dir", "--switch-ready-file"])
+            receipt = Path(args[-1])
+            self.assertEqual((receipt.name, receipt.parent.parent), ("ready.ok", self.root))
+            self.assertFalse(receipt.parent.exists())
+            self.assertEqual(launch.call_args.kwargs, {"creationflags": subprocess.CREATE_NO_WINDOW})
             self.assertFalse((self.state / desktop.DESKTOP_SETTINGS).exists())
             launch.reset_mock()
             frozen = self.root / "frozen data"
             fake_exe = str(self.root / "ExperimentDataCatalog.exe")
             with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", fake_exe):
                 self.assertEqual(api.switch_data_dir(str(frozen)), {"ok": True, "data_dir": str(frozen)})
-            self.assertEqual(launch.call_args.args[0], [fake_exe, "--data-dir", str(frozen), "--save-data-dir"])
+            args = launch.call_args.args[0]
+            self.assertEqual(args[:-1], [fake_exe, "--data-dir", str(frozen), "--save-data-dir", "--switch-ready-file"])
+            self.assertNotEqual(Path(args[-1]), receipt)
             self.assertEqual(launch.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
             self.assertEqual(launch.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
             self.assertFalse((self.state / desktop.DESKTOP_SETTINGS).exists())
@@ -263,7 +269,7 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(settings.read_text(encoding="utf-8"), prefs)
             launch.assert_not_called()
 
-    def test_switch_reports_immediate_child_failure_and_observes_ready_settings(self):
+    def test_switch_reports_child_failure_and_timeout_until_ready_receipt(self):
         existing, target = self.root / "catalog", self.root / "valid #库"
         self.state.mkdir(parents=True)
         settings = self.state / desktop.DESKTOP_SETTINGS
@@ -282,44 +288,76 @@ class DesktopTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, launch_error):
                 api.switch_data_dir(str(target))
             launch.side_effect = None
+            launch.return_value.poll.side_effect = [None, 1]
+            with patch.object(desktop, "monotonic", side_effect=(0, 2.5)), patch.object(desktop, "sleep") as wait:
+                with self.assertRaisesRegex(RuntimeError, launch_error):
+                    api.switch_data_dir(str(target))
+                wait.assert_called_once()
+            failed_receipt = Path(launch.call_args.args[0][-1])
+            self.assertFalse(failed_receipt.parent.exists())
             self.assertEqual(settings.read_text(encoding="utf-8"), previous)
 
+            launch.return_value.poll.side_effect = None
             launch.return_value.poll.return_value = None
-            with patch.object(desktop, "monotonic", side_effect=(0, 2)):
-                self.assertEqual(api.switch_data_dir(str(target)), {"ok": True, "data_dir": str(target)})
-            self.assertEqual(settings.read_text(encoding="utf-8"), previous)
+            settings.write_text(json.dumps({"data_dir": str(target)}), encoding="utf-8")
+            with patch.object(desktop, "monotonic", side_effect=(0, 11)):
+                self.assertEqual(api.switch_data_dir(str(target)), {"ok": True, "pending": True, "data_dir": str(target)})
+            pending_receipt = Path(launch.call_args.args[0][-1])
+            self.assertTrue(pending_receipt.parent.is_dir())
+            self.assertFalse(pending_receipt.exists())
+            api._window.destroy.assert_not_called()
 
-            def ready():
-                before = settings.stat()
-                settings.write_text(json.dumps({"data_dir": str(target)}), encoding="utf-8")
-                os.utime(settings, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
-                return None
+            def ready(command, **_options):
+                Path(command[-1]).write_bytes(b"ok")
+                return launch.return_value
 
-            launch.return_value.poll.side_effect = ready
+            launch.side_effect = ready
             with patch.object(desktop, "sleep") as wait:
                 self.assertEqual(api.switch_data_dir(str(target)), {"ok": True, "data_dir": str(target)})
                 wait.assert_not_called()
+            self.assertFalse(Path(launch.call_args.args[0][-1]).parent.exists())
 
-    def test_switch_child_saves_only_after_successful_server_start(self):
+    def test_switch_child_saves_and_signals_once_the_catalog_page_loads(self):
         previous, target = self.root / "catalog", self.root / "target"
         self.state.mkdir(parents=True)
         settings = self.state / desktop.DESKTOP_SETTINGS
+        ready = self.root / "ready.ok"
         prefs = {"data_dir": str(previous), "lab_plot_toolbox_path": str(self.root / "Toolbox.exe")}
         settings.write_text(json.dumps(prefs), encoding="utf-8")
+        loaded_event = self.webview.create_window.return_value.events.loaded
+        loaded_event.__iadd__.return_value = loaded_event
 
         def check_started(**_settings):
             session = json.loads((target / SESSION_FILE).read_text(encoding="utf-8"))
             self.assertEqual(get(session["port"], "/api/health", {"X-Catalog-Token": session["token"]})[0], 200)
+            self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), prefs)
+            self.assertFalse(ready.exists())
+            window = self.webview.create_window.return_value
+            loaded = window.events.loaded.__iadd__.call_args.args[0]
+            window.get_current_url.return_value = "about:blank"
+            loaded()
+            self.assertFalse(ready.exists())
+            self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), prefs)
+            self.show_catalog_page(self.webview.create_window.call_args.kwargs["js_api"])
+            loaded()
             self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), {**prefs, "data_dir": str(target)})
+            self.assertEqual(ready.read_bytes(), b"ok")
+            with patch.object(desktop.os, "replace", side_effect=AssertionError("Repeated load wrote settings")):
+                loaded()
 
-        with patch.object(sys, "argv", ["desktop.py", "--data-dir", str(target), "--save-data-dir"]), \
+        args = ["desktop.py", "--data-dir", str(target), "--save-data-dir", "--switch-ready-file", str(ready)]
+        with patch.object(sys, "argv", args), \
                 patch.object(Handler, "log_message"):
             with make_server(target, 0):
                 self.assertEqual(desktop.main(), 1)
                 self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), prefs)
                 self.webview.start.assert_not_called()
+            self.webview.start.side_effect = RuntimeError("WebView2 failed before loading the catalog")
+            self.assertEqual(desktop.main(), 1)
+            self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), prefs)
+            self.assertFalse(ready.exists())
             self.webview.start.side_effect = check_started
-            self.assertEqual(desktop.main(), 0)
+            self.assertEqual(desktop.main(), 0, (self.state / "desktop.log").read_text(encoding="utf-8"))
         self.dialog.assert_not_called()
         self.assertEqual(desktop.saved_data_dir(self.state), target)
         self.assertFalse(list(self.state.glob(".part-*")))
@@ -409,7 +447,8 @@ class DesktopTests(unittest.TestCase):
             reg jar cpl inf scf appref-ms chm py pyw dll sys drv ocx gadget application xbap vxd sh bash ps2
             ws wsc sct slk iqy dqy rqy oqy
         """.split()
-        with make_server(self.root / "catalog", 0) as service, patch.object(desktop.os, "startfile") as shell_open:
+        with make_server(self.root / "catalog", 0) as service, patch.object(desktop.os, "startfile") as shell_open, \
+                patch.object(desktop, "reveal_in_explorer") as reveal:
             api = desktop.DesktopAPI(service, self.state, folder, self.webview)
             api._window = self.show_catalog_page(api)
             store = service.store
@@ -418,19 +457,34 @@ class DesktopTests(unittest.TestCase):
             def attach(name):
                 return store.add_file(record, name, "XRD", io.BytesIO(b"data"), 4)
 
-            for name in [*(f"trace.csv.{extension.upper()} . " for extension in dangerous), ".ExE"]:
+            for name in [*(f"trace.csv.{extension.upper()} . " for extension in dangerous), ".ExE", "Desktop.INI ."]:
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, "该文件类型存在执行风险，无法直接打开，请下载后检查。"):
                     api.open_attachment_external(attach(name))
             shell_open.assert_not_called()
+            reveal.assert_not_called()
             self.assertEqual(list(folder.iterdir()), [])
-            for name, sanitized in (("scan.xml", "scan.xml"), ("trace.xy", "trace.xy"), ("intensity.RAW", "intensity.RAW"),
-                                    ("acquisition", "acquisition"), ("plot.ASC .", "plot.ASC"), ("LPT1.csv", "_LPT1.csv"),
-                                    ("CON" + " " * 116 + "discarded", "_CON")):
+            for name, sanitized in (("trace.xy", "trace.xy"), ("intensity.RAW", "intensity.RAW"),
+                                    ("plot.ASC .", "plot.ASC"), ("LPT1.csv", "_LPT1.csv")):
                 with self.subTest(name=name):
                     self.assertEqual(api.open_attachment_external(attach(name)), {"ok": True})
                     opened = Path(shell_open.call_args.args[0])
                     self.assertEqual(opened.name, sanitized)
                     self.assertEqual(opened.read_bytes(), b"data")
+            reveal.assert_not_called()
+            shell_open.reset_mock()
+            reveal_only = [(f"scan.{ext}", f"scan.{ext}") for ext in ("html", "htm", "svg", "mht", "mhtml", "xhtml",
+                                                                    "xml", "ini", "custom")]
+            reveal_only.extend((("acquisition", "acquisition"), ("CON" + " " * 116 + "discarded", "_CON")))
+            for name, sanitized in reveal_only:
+                with self.subTest(name=name):
+                    result = api.open_attachment_external(attach(name))
+                    copy = Path(result["revealed"])
+                    self.assertEqual(result, {"ok": True, "revealed_only": True, "revealed": str(copy)})
+                    self.assertEqual((copy.name, copy.read_bytes()), (sanitized, b"data"))
+                    self.assertFalse(copy.stat().st_mode & stat.S_IWRITE)
+                    reveal.assert_called_with(copy)
+            shell_open.assert_not_called()
+            self.assertEqual(reveal.call_count, len(reveal_only))
 
     def test_explorer_selection_handles_commas_spaces_and_full_width_pointers(self):
         path = self.root / "trace #1, 数据.csv"
@@ -599,6 +653,20 @@ class DesktopTests(unittest.TestCase):
 
 
 class LauncherDocumentationTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "stop.ps1 uses Windows PowerShell")
+    def test_windows_stop_forwarder_propagates_the_start_scripts_exit_code(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            stop = app / "stop.ps1"
+            stop.write_bytes((ROOT / stop.name).read_bytes())
+            for code in (0, 17):
+                with self.subTest(code=code):
+                    (app / "start.ps1").write_text(f"param([switch]$Stop)\nif (-not $Stop) {{ exit 43 }}\nexit {code}\n",
+                                                 encoding="ascii")
+                    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                                             "Bypass", "-File", str(stop)], cwd=app, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, code, result.stderr)
+
     def test_windows_launcher_lists_current_python_install_locations_first(self):
         script = (ROOT / "start.ps1").read_text(encoding="utf-8")
         candidates = [script.index(f"'Python{version}/python.exe'") for version in (313, 312, 311, 310, 39)]

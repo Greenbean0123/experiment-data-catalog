@@ -14,6 +14,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import tempfile
 import threading
 import uuid
@@ -24,7 +25,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import combinations, islice
+from itertools import chain, combinations, islice
 from pathlib import Path
 from sys import float_info
 from time import monotonic
@@ -89,6 +90,7 @@ APP_ID = "experiment-data-catalog"
 # Lab-specific conventions (labels, precursor aliases, phase presets, ID prefixes) live in the data folder,
 # never in the program source. See README, "Lab conventions".
 LOCAL_CATALOG = "local-catalog.json"
+NO_PENDING_LOCAL_CATALOG = object()
 STALE_LOCAL_CATALOG = "本地约定已在其他窗口修改，请刷新后再保存。"
 UNPARSABLE_LOCAL_CATALOG = "local-catalog.json 无法解析，请先修复文件或删除后再编辑。"
 JS_WHITESPACE = ("\t\n\v\f\r \u00a0\u1680" + "".join(chr(code) for code in range(0x2000, 0x200b))
@@ -620,15 +622,19 @@ def validate_template_value(field, value):
 def read_record_table(rows):
     first = next(rows, None)
     if first is None:
-        return [], []
-    header_index, header = first
+        return [], [], {}
+    header_index, header, _ = first
     width, total_text, data = len(header), sum(map(len, header)), []
-    for index, row in rows:
+    uncached = {}
+    for index, row, formulas in rows:
         width = max(width, len(row))
         if width > MAX_IMPORT_COLUMNS:
             raise Problem(IMPORT_TABLE_LIMIT)
-        if any(cell.strip() for cell in row):
-            data.append((index - header_index, row))
+        if formulas or any(cell.strip() for cell in row):
+            number = index - header_index
+            data.append((number, row))
+            if formulas:
+                uncached[number] = formulas
             if len(data) > MAX_IMPORT_ROWS:
                 raise Problem(IMPORT_TABLE_LIMIT)
             total_text += sum(map(len, row))
@@ -637,7 +643,7 @@ def read_record_table(rows):
     if width > MAX_IMPORT_COLUMNS:
         raise Problem(IMPORT_TABLE_LIMIT)
     columns = [(header[index].strip() if index < len(header) else "") or f"列 {index + 1}" for index in range(width)]
-    return columns, [(index, row + [""] * (width - len(row))) for index, row in data]
+    return columns, [(index, row + [""] * (width - len(row))) for index, row in data], uncached
 
 
 def decode_table_text(data):
@@ -679,42 +685,55 @@ def spectrum_row(line, delimiter):
     return next(csv.reader([line], delimiter=delimiter)) if delimiter else line.split()
 
 
+def spectrum_numeric_row(row):
+    return sum(preview_number(cell, None) is not None for cell in row) >= 2
+
+
 def spectrum_text_rows(source):
     comments = ("#", "%", ";", "//", "[")
-    lines = (line.strip() for line in io.StringIO(source, newline=None) if line.strip())
+    delimiters = (",", ";", "\t", None)
+    lines = map(str.strip, io.StringIO(source, newline=None))
     previous, pending, fallback = "", None, None
+    multiple_candidates = False
     for line in lines:
+        if not line:
+            continue
         if line.startswith(comments):
             previous = line
             continue
         if pending:
             delimiter, header, first = pending
             row = spectrum_row(line, delimiter)
-            if len(row) == len(first) and sum(preview_number(cell, None) is not None for cell in row) >= 2:
+            if len(row) == len(first) and spectrum_numeric_row(row):
                 rows = [first, row]
                 for line in lines:
-                    if line.startswith(comments):
+                    if not line or line.startswith(comments):
                         continue
                     row = spectrum_row(line, delimiter)
-                    if len(row) != len(first):
-                        break
+                    if len(row) != len(first) or not spectrum_numeric_row(row):
+                        tail = islice(chain((line,), lines), MAX_PREVIEW_ROWS + 50)
+                        multi_segment = any(spectrum_numeric_row(spectrum_row(rest, split))
+                                            for rest in tail if rest and not rest.startswith(comments) for split in delimiters)
+                        return header, rows, multi_segment
                     rows.append(row)
                     if len(rows) > MAX_PREVIEW_ROWS:
                         raise Problem("文本数据超过 20000 行，请下载查看。", 413)
-                return header, rows
+                return header, rows, False
         pending = None
-        for delimiter in (",", ";", "\t", None):
+        for delimiter in delimiters:
             row = spectrum_row(line, delimiter)
-            if sum(preview_number(cell, None) is not None for cell in row) >= 2:
+            if spectrum_numeric_row(row):
                 heading = re.sub(r"^(?:[#%;]+|//)\s*", "", previous)
                 header = spectrum_row(heading, delimiter) if heading else []
                 is_header = len(header) == len(row) and all(cell.strip() and preview_number(cell, None) is None for cell in header)
                 pending = delimiter, header if is_header else None, row
                 if fallback is None:
                     fallback = pending
+                else:
+                    multiple_candidates = True
                 break
         previous = line
-    return (fallback[1], [fallback[2]]) if fallback else (None, [])
+    return (fallback[1], [fallback[2]], multiple_candidates) if fallback else (None, [], False)
 
 
 def preview_table_columns(header, data_rows):
@@ -725,7 +744,7 @@ def preview_table_columns(header, data_rows):
 
 
 def text_file_preview(data, delimiter_table, x_col, y_col):
-    header = None
+    header, multi_segment = None, False
     if delimiter_table:
         rows = [row for _, row in islice((entry for entry in csv_record_rows(data, preview=True)
                                          if any(cell.strip() for cell in entry[1])), MAX_PREVIEW_ROWS + 2)]
@@ -733,10 +752,10 @@ def text_file_preview(data, delimiter_table, x_col, y_col):
             header = rows[0]
         data_rows = rows[1:] if header is not None else rows
     else:
-        header, data_rows = spectrum_text_rows(decode_table_text(data))
+        header, data_rows, multi_segment = spectrum_text_rows(decode_table_text(data))
     width, numeric_columns = preview_table_columns(header, data_rows)
     if delimiter_table and len(numeric_columns) < 2:
-        spec_header, spec_data = spectrum_text_rows(decode_table_text(data))
+        spec_header, spec_data, multi_segment = spectrum_text_rows(decode_table_text(data))
         spec_width, spec_numeric = preview_table_columns(spec_header, spec_data)
         if len(spec_numeric) >= 2:
             header, data_rows, width, numeric_columns = spec_header, spec_data, spec_width, spec_numeric
@@ -756,13 +775,19 @@ def text_file_preview(data, delimiter_table, x_col, y_col):
     labels = [columns[x], columns[y]] if selected or (header is not None and all(len(row) >= 2 for row in rows)) else []
     # Refinement tables can include a fitted background aligned to the observed intensity.
     background_names = {"bkg", "ybkg", "y_bkg", "background", "ybackground"}
-    background_column = next((index for index, name in enumerate(names) if index >= 2 and name.strip().lower() in background_names), None)
-    background = [float(row[background_column]) for row in data_rows] if points and y == 1 and background_column in numeric_columns else []
+    excluded_y = background_names | {"ycal", "ycalc", "y_calc", "calc", "calculated", "diff", "ydiff", "y_diff", "difference"}
+    background_column = next((index for index in numeric_columns if index not in (x, y)
+                              and index < len(names) and names[index].strip().lower() in background_names), None)
+    background = ([float(row[background_column]) for row in data_rows]
+                  if points and background_column is not None and y < len(names)
+                  and names[y].strip().lower() not in excluded_y else [])
     visible = rows[:51]
     return {"rows": [[cell[:1000] for cell in row[:20]] for row in visible],
             "truncated": len(rows) > 51 or any(len(row) > 20 or any(len(cell) > 1000 for cell in row) for row in visible),
             "points": points, "labels": labels, "background": background, "columns": columns,
-            "numeric_columns": numeric_columns, "x_column": x, "y_column": y}
+            "background_column": columns[background_column] if background else "",
+            "numeric_columns": numeric_columns, "x_column": x, "y_column": y,
+            "multi_segment": multi_segment, "total_data_rows": len(data_rows)}
 
 
 def xlsx_part(base, target):
@@ -798,7 +823,10 @@ def xlsx_record_cell(cell, shared, date_styles, date1904):
     if kind == "inlineStr":
         value = cell.find("./{*}is")
         return xlsx_string(value) if value is not None else ""
-    value = cell.findtext("./{*}v", "")
+    cached = cell.find("./{*}v")
+    value = (cached.text or "") if cached is not None else ""
+    if cell.find("./{*}f") is not None and (cached is None or (kind != "str" and not value.strip())):
+        return None
     if not value:
         return ""
     if kind == "s":
@@ -823,7 +851,7 @@ def xlsx_record_rows(worksheet, shared, date_styles, date1904):
     row_index = 0
     for element in sheet_data.iterfind("./{*}row"):
         ref = element.get("r")
-        row, column = [], 0
+        row, column, uncached = [], 0, set()
         for cell in element.iterfind("./{*}c"):
             reference = cell.get("r")
             next_column = column + 1
@@ -841,20 +869,22 @@ def xlsx_record_rows(worksheet, shared, date_styles, date1904):
             column = next_column
             value = xlsx_record_cell(cell, shared, date_styles, date1904)
             if column > MAX_IMPORT_COLUMNS:
-                if value:
+                if value or value is None:
                     raise Problem(IMPORT_TABLE_LIMIT)
                 continue
-            if not value and cell.find("./{*}v") is None and cell.find("./{*}is") is None:
+            if value is None:
+                uncached.add(column - 1)
+            elif not value and cell.find("./{*}v") is None and cell.find("./{*}is") is None:
                 continue
             row.extend([""] * (column - len(row) - 1))
-            row.append(value)
+            row.append(value or "")
         if ref is None:
             ref = str(row_index + 1)
         if not re.fullmatch(r"[1-9][0-9]{0,6}", ref) or int(ref) <= row_index:
             raise ValueError("Invalid worksheet row")
         row_index = int(ref)
         if row:
-            yield row_index, row
+            yield row_index, row, uncached
 
 
 def read_xlsx_record_table(data, requested_sheet):
@@ -903,13 +933,13 @@ def read_xlsx_record_table(data, requested_sheet):
             styles = xlsx_date_styles(part(styles_path)) if styles_path in book.namelist() else set()
             properties = workbook.find("./{*}workbookPr")
             date1904 = properties is not None and properties.get("date1904") in ("1", "true")
-            columns, rows = read_record_table(xlsx_record_rows(part(sheet_path), shared, styles, date1904))
+            columns, rows, uncached = read_record_table(xlsx_record_rows(part(sheet_path), shared, styles, date1904))
         except Problem as exc:
             exc.details.update(sheets=list(sheets), sheet=selected)
             raise
         except IMPORT_READ_ERRORS as exc:
             raise Problem(UNREADABLE_IMPORT, sheets=list(sheets), sheet=selected) from exc
-    return list(sheets), selected, columns, rows
+    return list(sheets), selected, columns, rows, uncached
 
 
 def record_import_language(payload):
@@ -982,7 +1012,7 @@ def import_validation_message(target, field, text):
     return f"Enter a valid value up to {TEXT_LIMITS[target]} characters long."
 
 
-def record_import_values(row, cells, mapping, template, labels, *, english=False):
+def record_import_values(row, cells, mapping, template, labels, uncached, *, english=False):
     values, extra, template_values, errors = {}, [], {}, []
     sample, extra_count = "", 0
     for column, target in mapping:
@@ -990,11 +1020,15 @@ def record_import_values(row, cells, mapping, template, labels, *, english=False
         text = raw.strip()
         if target == "sample_id":
             sample = text
-        elif not text:
+        elif not text and column not in uncached:
             continue
         field = template.get(target)
         extra_name = target[6:] if target.startswith("extra:") else ""
         label = field["label"] if field else extra_name or labels[target]
+        if column in uncached:
+            errors.append(f"Row {row}: {label}: Contains an uncached spreadsheet formula; save calculated values in Excel before importing."
+                          if english else f"第 {row} 行 {label}：含未缓存的公式结果，请先在 Excel 中保存计算结果后再导入。")
+            continue
         unit = field["unit"] if field and field["type"] == "number" else IMPORT_UNITS.get(target)
         value = raw
         if unit is not None:
@@ -1416,35 +1450,40 @@ class Store:
 
     def local_catalog(self):
         with self.lock:
-            if self.recover_local_catalog() is None:
-                try:
-                    data = self.local_catalog_bytes()
-                except OSError:
-                    return self._catalog_data
-                self.refresh_local_catalog(data)
+            try:
+                data = self.current_local_catalog_bytes()
+            except OSError:
+                return self._catalog_data
+            self.refresh_local_catalog(data)
             return self._catalog_data
 
+    def current_local_catalog_bytes(self):
+        pending = self.recover_local_catalog()
+        return self.local_catalog_bytes() if pending is NO_PENDING_LOCAL_CATALOG else pending
+
     def recover_local_catalog(self):
-        """Retry publication and return the committed bytes if the file is still pending."""
+        """Retry publication and return the committed state if the file is still pending."""
         with self.connect() as db:
             pending = db.execute("SELECT value FROM app_settings WHERE key='pending_local_catalog'").fetchone()
             if pending is None:
-                return None
-            data = pending["value"]
+                return NO_PENDING_LOCAL_CATALOG
+            data = None if pending["value"] == "null" else pending["value"]
             self.grouping_prefixes = frozenset(self.setting(db, "accepted_notebook_prefixes", []))
-            self._catalog_data = decode_local_catalog(data)
-            self._catalog_revision = local_catalog_revision(data)
-            self._catalog_error = {}
             path = self.data / LOCAL_CATALOG
             try:
-                with prepare_file_replacement(path, data) as part:
+                prepared = nullcontext() if data is None else prepare_file_replacement(path, data)
+                with prepared as part:
                     self.publish_local_catalog(db, path, part)
             except OSError:
                 return data
+            return NO_PENDING_LOCAL_CATALOG
 
     @staticmethod
     def publish_local_catalog(db, path, part):
-        os.replace(part, path)
+        if part is None:
+            path.unlink(missing_ok=True)
+        else:
+            os.replace(part, path)
         db.execute("DELETE FROM app_settings WHERE key='pending_local_catalog'")
 
     def migrate_shared_defaults(self, db):
@@ -1593,8 +1632,7 @@ class Store:
 
     def get_local_catalog(self):
         with self.lock:
-            if self.recover_local_catalog() is None:
-                self.refresh_local_catalog(self.local_catalog_bytes(), retry_conflict=True)
+            self.refresh_local_catalog(self.current_local_catalog_bytes(), retry_conflict=True)
             revision, error = self._catalog_revision, self._catalog_error
             local = {} if error.get("error_kind") == "unparsable" else self._catalog_data
             active_prefixes = sorted(self.grouping_prefixes)
@@ -1623,7 +1661,7 @@ class Store:
             raise Problem("本地约定格式不正确：需提供版本号。")
         with self.lock:
             pending = self.recover_local_catalog()
-            data = self.local_catalog_bytes() if pending is None else pending
+            data = self.local_catalog_bytes() if pending is NO_PENDING_LOCAL_CATALOG else pending
             local = decode_local_catalog(data)
             if local is None:
                 raise Problem(UNPARSABLE_LOCAL_CATALOG, 409)
@@ -1641,7 +1679,7 @@ class Store:
                 self.apply_notebook_prefixes(db, prefixes)
                 db.execute("""INSERT INTO app_settings VALUES ('pending_local_catalog', ?)
                               ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (content,))
-                if pending is None and self.local_catalog_bytes() != data:
+                if pending is NO_PENDING_LOCAL_CATALOG and self.local_catalog_bytes() != data:
                     raise Problem(STALE_LOCAL_CATALOG, 409)
                 db.commit()
                 self.grouping_prefixes = prefixes
@@ -1683,7 +1721,7 @@ class Store:
         finally:
             db.close()
 
-    def list(self, ids=None, project_id=None, *, db=None, template_versions=None):
+    def list(self, ids=None, project_id=None, *, db=None, template_versions=None, include_template=True):
         # shortcut: load the local notebook in one request; add pagination for tens of thousands of records.
         params = tuple(dict.fromkeys(ids)) if ids is not None else ()
         if ids is not None and not params:
@@ -1719,7 +1757,7 @@ class Store:
             finally:
                 if large_selection:
                     connection.execute("DROP TABLE IF EXISTS temp.selected_records")
-            if template_versions is None and ids is None and project_id is None:
+            if include_template and template_versions is None and ids is None and project_id is None:
                 template_versions = self.template_versions(connection)
             templates = {}
             for record in records:
@@ -1741,7 +1779,7 @@ class Store:
                 if details:
                     record["lab_data"] = details
                 record_project, revision = record["project_id"], details.get("template_revision")
-                if type(revision) is int and revision > 0 and not is_dataset(record):
+                if include_template and type(revision) is int and revision > 0 and not is_dataset(record):
                     if template_versions is None:
                         key = (record_project, revision)
                         if key not in templates:
@@ -1776,9 +1814,9 @@ class Store:
                     "templates": {project: next(reversed(versions.values())) for project, versions in template_versions.items()},
                     "condition_options": self.condition_options(connection)}
 
-    def experiments_etag(self, db, instance, backup, onboarding, demo_project_id):
+    def experiments_etag(self, db, instance, backup, onboarding, demo_project_id, *, compact=False):
         context = (instance, self._catalog_revision, self._catalog_error, sorted(self.grouping_prefixes),
-                   backup, onboarding, demo_project_id)
+                   backup, onboarding, demo_project_id, compact)
         digest = hashlib.sha256(json.dumps(context, sort_keys=True).encode("utf-8"))
         # Record changes bump their revisions. File events also cover mutations to the trash.
         for query in ("SELECT id, revision, updated_at FROM experiments ORDER BY id",
@@ -2776,11 +2814,11 @@ class Store:
         try:
             if extension == ".csv":
                 sheets, selected = [], ""
-                columns, rows = read_record_table(csv_record_rows(data))
+                columns, rows, uncached = read_record_table((index, row, ()) for index, row in csv_record_rows(data))
                 if not columns:
                     raise ValueError("Missing CSV header")
             elif extension == ".xlsx":
-                sheets, selected, columns, rows = read_xlsx_record_table(data, sheet)
+                sheets, selected, columns, rows, uncached = read_xlsx_record_table(data, sheet)
             else:
                 raise ValueError("Unsupported spreadsheet type")
         except Problem as exc:
@@ -2792,7 +2830,7 @@ class Store:
         upload_id = uuid.uuid4().hex
         with self.lock:
             expires = self.expire_record_uploads() + IMPORT_TTL
-            self.record_uploads[upload_id] = (expires, columns, rows)
+            self.record_uploads[upload_id] = (expires, columns, rows, uncached)
         return {"upload_id": upload_id, "format": extension[1:], "sheets": sheets, "sheet": selected,
                 "columns": columns, "rows": [row for _, row in rows[:20]], "total_rows": len(rows)}
 
@@ -2808,7 +2846,7 @@ class Store:
             self.expire_record_uploads()
             if not isinstance(upload_id, str) or upload_id not in self.record_uploads:
                 raise Problem("The import file expired. Select the file again." if english else EXPIRED_IMPORT, 404)
-            _, columns, table = self.record_uploads[upload_id]
+            _, columns, table, uncached = self.record_uploads[upload_id]
             mapping = record_import_mapping(payload.get("mapping"), len(columns), english=english)
             if existing not in ("skip", "fail"):
                 raise Problem("Choose how to handle existing sample IDs." if english else "请选择如何处理已存在的样品编号。")
@@ -2846,8 +2884,12 @@ class Store:
             records = db.execute("SELECT * FROM experiments WHERE project_id=? ORDER BY id", (project_id,)).fetchall()
             existing_samples = {record["sample_id"].translate(SQLITE_NOCASE): record["id"] for record in records}
             seen, duplicates = set(), []
+            mapped_columns = {column for column, _ in mapping}
             for number, cells in table:
-                sample, values, errors = record_import_values(number, cells, mapping, fields, labels, english=english)
+                formulas = uncached[number] & mapped_columns if number in uncached else ()
+                if number in uncached and not formulas and not any(cell.strip() for cell in cells):
+                    continue
+                sample, values, errors = record_import_values(number, cells, mapping, fields, labels, formulas, english=english)
                 key = values.get("sample_id", "").translate(SQLITE_NOCASE)
                 duplicate = existing_samples.get(key)
                 repeated = key in seen
@@ -2859,7 +2901,7 @@ class Store:
                 if duplicate and existing == "fail":
                     errors.append(f"Row {number}: {labels['sample_id']} already exists in this project (including archived records)."
                                   if english else f"第 {number} 行 {labels['sample_id']}：{DUPLICATE_SAMPLE}")
-                elif duplicate and not repeated:
+                elif duplicate and not repeated and not formulas:
                     errors = []
                 action = "error" if errors else ("skip" if duplicate else "create")
                 if key:
@@ -3871,11 +3913,11 @@ class Store:
                         raise Problem(("Attachment checksum no longer matches: " if english else "附件校验值已变化：") + file["name"], 409)
                 archive.writestr("README.txt", "Start with samples.csv or manifest.json. The files field in the manifest maps each sample to its original attachments and checksums. Parent IDs outside the selection are listed under external_parents as references. This package is for handoff; use Full backup to restore the app.\n")
 
-    def snapshot_database(self, destination):
+    def snapshot_database(self, destination, *, embed_local_catalog=False):
         """Copy the live database consistently; return the attachments and source photos it references."""
         with self.lock, self.connect() as source:
-            pending = self.recover_local_catalog()
-            with closing(sqlite3.connect(destination)) as target:
+            conventions = self.current_local_catalog_bytes()
+            with closing(sqlite3.connect(destination)) as target, target:
                 source.backup(target)
                 target.execute("PRAGMA journal_mode=DELETE").fetchone()
                 target.row_factory = sqlite3.Row
@@ -3883,36 +3925,39 @@ class Store:
                 sources = [dict(row) for row in target.execute("SELECT id, name, sha256 FROM review_sources ORDER BY id")]
                 summary = {"records": target.execute("SELECT COUNT(*) FROM experiments").fetchone()[0],
                            "catalog_id": json.loads(target.execute("SELECT value FROM app_settings WHERE key='catalog_id'").fetchone()[0])}
-            conventions = self.local_catalog_bytes() if pending is None else pending
+                if embed_local_catalog:
+                    # The TEXT null marks deletion. Catalog bytes are stored as a BLOB.
+                    target.execute("INSERT OR REPLACE INTO app_settings VALUES ('pending_local_catalog', ?)",
+                                   ("null" if conventions is None else conventions,))
         return files, sources, summary, conventions
 
     def backup(self, destination):
-        with self.file_copy_lock, tempfile.TemporaryDirectory() as folder:
-            snapshot = Path(folder) / "experiments.sqlite3"
+        with self.file_copy_lock, tempfile.TemporaryDirectory() as temporary:
+            snapshot = Path(temporary) / "experiments.sqlite3"
             files, review_sources, summary, conventions = self.snapshot_database(snapshot)
             # Prevent purge from removing snapshot files during compression without blocking other writes.
             with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
                 archive.write(snapshot, "data/experiments.sqlite3")
-                for file in files:
-                    path = self.files / file["id"]
-                    digest = hashlib.sha256()
-                    try:
-                        if not path.is_file():
-                            raise FileNotFoundError(path)
-                        member = zipfile.ZipInfo.from_file(path, "data/files/" + file["id"])
-                        stored = Path(file["name"]).suffix.lower() in COMPRESSED_SUFFIXES
-                        member.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
-                        with path.open("rb") as source, archive.open(member, "w") as target:
-                            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                                digest.update(chunk)
-                                target.write(chunk)
-                    except FileNotFoundError as exc:
-                        raise Problem(f"附件文件缺失：{file['name']}", 409) from exc
-                    if digest.hexdigest() != file["sha256"]:
-                        raise Problem(f"附件校验失败：{file['name']}", 409)
-                for source in review_sources:
-                    archive.write(self.data / "review-sources" / source["id"], "data/review-sources/" + source["id"],
-                                  compress_type=zipfile.ZIP_STORED)
+                groups = (("files", files, "附件文件", "附件"),
+                          ("review-sources", review_sources, "来源照片", "来源照片"))
+                for folder, items, missing_label, label in groups:
+                    for item in items:
+                        path = self.data / folder / item["id"]
+                        digest = hashlib.sha256()
+                        try:
+                            if not path.is_file():
+                                raise FileNotFoundError(path)
+                            member = zipfile.ZipInfo.from_file(path, f"data/{folder}/{item['id']}")
+                            stored = folder == "review-sources" or Path(item["name"]).suffix.lower() in COMPRESSED_SUFFIXES
+                            member.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+                            with path.open("rb") as source, archive.open(member, "w") as target:
+                                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                                    digest.update(chunk)
+                                    target.write(chunk)
+                        except FileNotFoundError as exc:
+                            raise Problem(f"{missing_label}缺失：{item['name']}", 409) from exc
+                        if digest.hexdigest() != item["sha256"]:
+                            raise Problem(f"{label}校验失败：{item['name']}", 409)
                 if conventions is not None:
                     archive.writestr("data/" + LOCAL_CATALOG, conventions)
                 archive.writestr("RESTORE.txt", "Experiment Data Catalog backup\nStop the app before restoring. Keep the existing data folder as a separate backup. Extract this archive into a fresh copy of the app folder (never merge two data folders), then start the app. The data folder includes all records, archived records, and attachments. CSV exports alone are not full backups.\n")
@@ -3940,16 +3985,47 @@ class Store:
         target = Path(value.strip()).expanduser()
         if not target.is_absolute():
             raise Problem("请填写备份文件夹的完整路径，例如 E:\\实验数据备份。")
+        target = self.validate_backup_paths(target)
+        mirror = target / "data"
+        if (mirror / DataDirLock.FILENAME).exists():
+            self.lock_backup_destination(mirror).release()
+        self.check_backup_catalog(target)
+        return target
+
+    @staticmethod
+    def _ensure_real_mirror_path(root, candidate):
+        message = "备份目录包含符号链接或重定向路径，已拒绝写入。"
+        if not candidate.is_relative_to(root):
+            raise Problem(message, 400)
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        path = root
+        for component in ("", *candidate.relative_to(root).parts):
+            path = path / component
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & reparse:
+                raise Problem(message, 400)
+        if not candidate.resolve().is_relative_to(root):
+            raise Problem(message, 400)
+
+    def validate_backup_paths(self, target):
+        target = Path(target).absolute()
+        self._ensure_real_mirror_path(Path(target.anchor), target)
         target = target.resolve()
         live = self.data.resolve()
-        mirror = (target / "data").resolve()
+        mirror = target / "data"
         if target.is_relative_to(live) or mirror.is_relative_to(live) or live.is_relative_to(mirror):
             raise Problem("备份文件夹不能是当前实验库的数据目录或其子目录，请选择另一个位置（最好是另一块磁盘）。")
         if target.exists() and not target.is_dir():
             raise Problem("备份路径已存在且不是文件夹。")
-        if (mirror / DataDirLock.FILENAME).exists():
-            self.lock_backup_destination(mirror).release()
-        self.check_backup_catalog(target)
+        history = target / "db-history"
+        snapshot_names = ("experiments.sqlite3", ".part-experiments.sqlite3")
+        for path in (mirror / "files", mirror / "review-sources", mirror / DataDirLock.FILENAME,
+                     mirror / LOCAL_CATALOG, history / snapshot_names[1], target / BACKUP_MARKER, target / "RESTORE.txt",
+                     *(mirror / (name + suffix) for name in snapshot_names for suffix in ("", "-wal", "-shm", "-journal"))):
+            self._ensure_real_mirror_path(target, path)
         return target
 
     @staticmethod
@@ -4055,6 +4131,7 @@ class Store:
         return digest.hexdigest()
 
     def folder_backup(self, target, verify=False):
+        target = self.validate_backup_paths(target)
         lock = self.lock_backup_destination(target / "data")
         try:
             self.check_backup_catalog(target)
@@ -4065,24 +4142,40 @@ class Store:
     def write_folder_backup(self, target, verify):
         """Mirror the catalog into target/data. Attachments are immutable, so only new files are copied.
 
-        Publish the database snapshot before updating the conventions file.
+        The snapshot can recover its conventions if publication is interrupted.
         """
         mirror = target / "data"
         history = target / "db-history"
         for folder in (mirror / "files", mirror / "review-sources", history):
             folder.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        previous_snapshots = set(history.glob("experiments-*.sqlite3"))
+        for old in previous_snapshots:
+            self._ensure_real_mirror_path(target, old)
+        history_snapshot = history / f"experiments-{stamp}.sqlite3"
+        suffix = 2
+        while history_snapshot in previous_snapshots:
+            history_snapshot = history / f"experiments-{stamp}-{suffix}.sqlite3"
+            suffix += 1
         snapshot = mirror / ".part-experiments.sqlite3"
         history_copy = history / ".part-experiments.sqlite3"
         snapshot.unlink(missing_ok=True)
         try:
             with self.file_copy_lock:
-                files, sources, summary, conventions = self.snapshot_database(snapshot)
+                files, sources, summary, conventions = self.snapshot_database(snapshot, embed_local_catalog=True)
                 with closing(sqlite3.connect(snapshot)) as check:
                     if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise Problem("数据库快照完整性检查未通过，备份未完成。请查看服务日志。", 500)
-                entries = [(self.files / item["id"], mirror / "files" / item["id"], item["sha256"], item.get("size"), item["name"]) for item in files]
-                entries += [(self.data / "review-sources" / item["id"], mirror / "review-sources" / item["id"], item["sha256"], None, item["name"]) for item in sources]
+                entries = []
+                for folder, items in (("files", files), ("review-sources", sources)):
+                    for item in items:
+                        file_id = item["id"]
+                        if not isinstance(file_id, str) or not re.fullmatch(r"[a-f0-9]{32}", file_id):
+                            raise Problem(f"附件或来源照片的内部编号无效，备份未完成：{item['name']}", 409)
+                        destination = mirror / folder / file_id
+                        self._ensure_real_mirror_path(mirror, destination)
+                        self._ensure_real_mirror_path(mirror, destination.with_name(".part-" + file_id))
+                        entries.append((self.data / folder / file_id, destination, item["sha256"], item.get("size"), item["name"]))
                 missing = [name for source, _, _, _, name in entries if not source.is_file()]
                 if missing:
                     raise Problem("以下附件在实验库中缺失，备份未完成：" + "、".join(missing[:5]) + (" 等" if len(missing) > 5 else ""), 409)
@@ -4120,13 +4213,13 @@ class Store:
                 if self.file_digest(history_copy) != self.file_digest(snapshot):
                     raise Problem("数据库快照完整性检查未通过，备份未完成。请查看服务日志。", 500)
                 os.replace(snapshot, database)
-                os.replace(history_copy, history / f"experiments-{stamp}.sqlite3")
-                if part is None:
-                    catalog_path.unlink(missing_ok=True)
-                else:
-                    os.replace(part, catalog_path)
-            for old in sorted(history.glob("experiments-*.sqlite3"))[:-DB_HISTORY_KEEP]:
-                old.unlink(missing_ok=True)
+                os.replace(history_copy, history_snapshot)
+                with closing(sqlite3.connect(database)) as published, published:
+                    self.publish_local_catalog(published, catalog_path, part)
+            if len(previous_snapshots) >= DB_HISTORY_KEEP:
+                oldest = sorted(previous_snapshots, key=lambda path: (path.stat().st_mtime_ns, path.name))
+                for old in oldest[:len(oldest) + 1 - DB_HISTORY_KEEP]:
+                    old.unlink(missing_ok=True)
         finally:
             snapshot.unlink(missing_ok=True)
             history_copy.unlink(missing_ok=True)
@@ -4291,14 +4384,14 @@ class Handler(BaseHTTPRequestHandler):
                     result["records"] = store.list(ids=(row["id"] for row in members), db=db)
         return self.send_json(result, 200 if record_id else 201)
 
-    def send_experiments(self):
+    def send_experiments(self, compact=False):
         store = self.server.store
         with store.lock, store.connect() as db:
             local = store.local_catalog()
             db.execute("BEGIN")
             backup, onboarding = store.backup_status(db), store.onboarding(db)
             demo_project_id = store.setting(db, "demo_project_id")
-            etag = store.experiments_etag(db, self.server.instance, backup, onboarding, demo_project_id)
+            etag = store.experiments_etag(db, self.server.instance, backup, onboarding, demo_project_id, compact=compact)
             headers = (("ETag", etag),)
             tags = {part.strip().removeprefix("W/") for value in self.headers.get_all("If-None-Match", [])
                     for part in value.split(",")}
@@ -4310,7 +4403,7 @@ class Handler(BaseHTTPRequestHandler):
                 project_settings = store.project_settings_map(db, conventions["phase_presets"])
                 conventions["phase_presets"].update({project: entry["settings"]["phase_presets"]
                                                      for project, entry in project_settings.items() if entry["revision"]})
-                result = {"experiments": store.list(db=db, template_versions=templates),
+                result = {"experiments": store.list(db=db, template_versions=templates, include_template=not compact),
                           **store.catalog(db=db, template_versions=templates), "template_versions": templates, "backup": backup,
                           "translations": store.local_translations(local), "conventions": conventions,
                           "project_settings": project_settings, "onboarding": onboarding, "demo_project_id": demo_project_id,
@@ -4454,15 +4547,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self.send_json({"app": APP_ID, "version": 1, "workspace": str(store.data.resolve())})
             if path == "/api/source.zip":
-                from package_app import FILES, PACKAGE_NAME
+                from package_app import PACKAGE_NAME, write_source_zip
                 with tempfile.TemporaryDirectory() as folder:
                     archive_path = Path(folder) / (PACKAGE_NAME + "-source.zip")
-                    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
-                        for name in FILES:
-                            archive.write(ROOT / name, PACKAGE_NAME + "/" + name)
+                    write_source_zip(archive_path)
                     return self.send_file(archive_path, "application/zip", PACKAGE_NAME + "-source.zip")
             if path == "/api/experiments":
-                return self.send_experiments()
+                return self.send_experiments(compact=query.get("compact", [""])[0] == "1")
             if path == "/api/trash":
                 return self.send_json(store.trash(query.get("project_id", [""])[0]))
             if path == "/api/backup/status":

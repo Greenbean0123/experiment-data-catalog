@@ -574,6 +574,20 @@ const CatalogI18n = (() => {
     "当前工作区 · 未归档": "Active records in this workspace", "已有 XRD": "With XRD", "已有 NMR": "With NMR",
     "已关联衍射数据的实验": "Experiments with diffraction data", "已关联核磁数据的实验": "Experiments with NMR data",
     "去背景方法": "Background method", "背底": "Background", "不扣除": "None", "文件 bkg 列": "File bkg column", "SNIP 自动估计": "SNIP estimate", "没有可用的 bkg 列": "No usable bkg column",
+    "波长": "Wavelength",
+    "不换算 d": "No d-spacing",
+    "使用左右方向键逐点查看，按住 Shift 每次移动 10 点，按 Esc 隐藏读数。": "Use the left and right arrow keys to step through points. Hold Shift to move 10 points. Press Escape to hide the readout.",
+    "注意：叠图曲线的横轴列名不一致（{axes}），请核对单位。": "Overlay curves have different X-axis column names ({axes}). Check the units.",
+    "超出范围": "Out of range",
+    "X {x} · Y {y}": "X {x} · Y {y}",
+    "数据点 {count}": "Points {count}",
+    "横轴范围 {min}–{max}": "X range {min}–{max}",
+    "背底：文件内置 ({col})": "Background: from file ({col})",
+    "背底：SNIP 自动估计": "Background: SNIP estimate",
+    "未扣背底": "Background retained",
+    "未归一化": "Unnormalized",
+    "原始强度": "Raw intensity",
+    "注意：文件中间存在备注或分段行，当前仅绘制第 1 段数据（{count} 点），完整内容请切换数值表或下载查看。": "This file contains comments or segment breaks. Only the first data segment is plotted ({count} points). Switch to the numeric table or download the file to see more.",
     "再按最大值归一化到 1。": "Then scaled to max = 1. ", "仅用于预览，原始文件不变；悬停可看原始强度。": "Preview only; the original file is unchanged and hover shows raw intensity.", "已直接减去文件中的 bkg 列（精修拟合背底）。": "The bkg column stored in the file (refined background) is subtracted directly. ", "{file} 条曲线减去文件中的 bkg 列；{auto} 条没有 bkg 列，用 SNIP 自动估计（窗口 ±{window}{unit}）。": "{file} curves use the bkg column from the file; {auto} have no bkg column and use an automatic SNIP estimate (window ±{window}{unit}). ",
     "扣除背底": "Subtract background", "扣背底": "background subtracted", "归一化": "Normalize", "已归一化": "normalized", "堆叠偏移": "stacked offset", "窗口": "Window", "原始": "raw", "背底由 SNIP 算法自动估计（窗口 ±{window}{unit}）并扣除，再按最大值归一化到 1。比窗口更宽的起伏（如非晶包）会被当作背底，窗口应略大于最宽的衍射峰。仅用于预览，原始文件不变；悬停可看原始强度。": "Background estimated automatically with SNIP (window ±{window}{unit}) and subtracted, then scaled to max = 1. Features wider than the window (e.g. amorphous humps) count as background, so pick a window slightly wider than the broadest diffraction peak. Preview only; the original file is unchanged and hover shows raw intensity.", "背底由 SNIP 算法自动估计（窗口 ±{window}{unit}）并扣除。比窗口更宽的起伏（如非晶包）会被当作背底，窗口应略大于最宽的衍射峰。仅用于预览，原始文件不变；悬停可看原始强度。": "Background estimated automatically with SNIP (window ±{window}{unit}) and subtracted. Features wider than the window (e.g. amorphous humps) count as background, so pick a window slightly wider than the broadest diffraction peak. Preview only; the original file is unchanged and hover shows raw intensity.", "每条曲线按自身最小值–最大值缩放到 0–1；悬停可看原始值。": "Each curve is scaled to 0–1 by its own min–max; hover shows raw values.",
     "其他编号": "Other IDs", "样品数": "Samples",
@@ -643,7 +657,9 @@ const CatalogI18n = (() => {
     "正在保存…": "Saving…", "实验已保存到本机。": "Experiment saved locally.",
     "已归档 · 可恢复": "Archived · Restorable", "尚未填写备注。": "No notes yet.", "来源副本：": "Copied from: ",
     "下载": "Download", "尚未关联数据文件。": "No data files attached yet.", "选择文件": "Choose files",
-    "未选择文件": "No files selected", "已选择 {count} 个文件": "{count} files selected", "添加文件": "Add files",
+    "未选择文件": "No files selected", "已选择 {count} 个文件": "Selected files: {count}", "添加文件": "Add files",
+    "已选择 {count} 个文件（目标样品：{sample}）": "Selected files: {count} · Target sample: {sample}",
+    "目标样品：{sample} · 未选择文件": "Target sample: {sample} · No files selected",
     "文件将复制到本机 data 文件夹，原文件保持原样。单个文件上限 256 MB；文件夹请先压缩为 ZIP。": "Files are copied to your local data folder. Originals are preserved. Limit: 256 MB per file; zip folders before attaching.",
     "最近修改：": "Last updated: ", "附件校验值用于核对文件内容。": "Checksums help verify file contents.",
     "请先选择数据文件。": "Choose data files first.", "请选择非空文件，且每个文件不超过 256 MB。": "Select non-empty files no larger than 256 MB each.",
@@ -694,10 +710,12 @@ const CatalogI18n = (() => {
     "切换数据目录…": "Switch data folder…",
     "当前数据目录：{path}": "Current data folder: {path}",
     "正在切换到所选实验库目录…": "Switching to the selected catalog folder…",
+    "新窗口正在打开，就绪后可手动关闭当前窗口。": "The new window is still opening; you can close this window once it appears.",
     "外部打开": "Open externally",
     "在默认程序中打开只读副本": "Open a read-only copy in the default app",
     "在 Lab Plot Toolbox 中打开": "Open in Lab Plot Toolbox",
     "已打开只读附件副本。": "Opened a read-only copy of the attachment.",
+    "该格式不在直接打开白名单内，已在文件夹中选中只读副本。": "This file format is not opened directly; selected a read-only copy in Explorer.",
     "已打开 Lab Plot Toolbox 并在文件夹中选中只读副本，可直接拖入窗口。": "Opened Lab Plot Toolbox and selected a read-only copy in Explorer; drag it into the window.",
     "横轴": "X axis",
     "纵轴": "Y axis",
@@ -736,6 +754,11 @@ const CatalogI18n = (() => {
     "本地约定格式不正确：": "Invalid local conventions format: ",
     "找不到来源照片。": "Source photo not found.",
     "来源照片缺失，请检查备份。": "Source photo is missing; please check your backups.",
+    "来源照片缺失：": "Source photo is missing: ",
+    "来源照片校验失败：": "Source photo checksum failed: ",
+    "附件或来源照片的内部编号无效，备份未完成：": "The backup could not finish because an attachment or source photo has an invalid internal ID: ",
+    "含未缓存的公式结果，请先在 Excel 中保存计算结果后再导入。": "Contains an uncached spreadsheet formula; save calculated values in Excel before importing.",
+    "备份目录包含符号链接或重定向路径，已拒绝写入。": "Backup folder contains a symbolic link or redirected path; write refused.",
     "台账导入请求不正确。": "Invalid record import request.",
     "这次文件导入已有保存回执。": "This file import already has a saved receipt.",
     "目标样品已变化，请刷新后再上传。": "Target sample has changed; please refresh before uploading.",
@@ -752,7 +775,13 @@ const CatalogI18n = (() => {
     "请选择有效的附件与打开方式。": "Choose a valid attachment and application.",
     "该文件类型存在执行风险，无法直接打开，请下载后检查。": "This file type cannot be launched directly for safety; download it to inspect manually.",
     "未找到 Lab Plot Toolbox。": "Lab Plot Toolbox was not found.",
-    "未找到用于启动 Lab Plot Toolbox 的 Python 环境。": "Python was not found for Lab Plot Toolbox."
+    "未找到用于启动 Lab Plot Toolbox 的 Python 环境。": "Python was not found for Lab Plot Toolbox.",
+    "重置区间": "Reset zoom",
+    "导出 SVG": "Export SVG",
+    "显示区间 {min}–{max}": "Zoomed {min}–{max}",
+    "在图上横向拖动可放大区间，双击重置。使用左右方向键逐点查看，按住 Shift 每次移动 10 点，按 Esc 隐藏读数。": "Drag horizontally on the plot to zoom an X range; double-click to reset. Use the left and right arrow keys to step through points. Hold Shift to move 10 points. Press Escape to hide the readout.",
+    "拖动横轴可放大区间，双击或点“重置区间”恢复全范围。": "Drag across the X axis to zoom; double-click or select Reset zoom to restore the full range.",
+    "已导出 SVG 谱图。": "Exported SVG plot."
   };
 
   // Catalog-specific labels (series names, dataset titles, import-note wording) are derived from the user's
@@ -814,7 +843,7 @@ const CatalogI18n = (() => {
     const normalized = String(message || "").replace(/^(?:ValueError|RuntimeError|PermissionError|FileNotFoundError|OSError):\s*/, "");
     if (language !== "en") return normalized;
     if (Object.hasOwn(en, normalized)) return en[normalized];
-    for (const prefix of ["标记已完成前请填写必填字段：", "附件内容已变化：", "附件缺失或大小已变化：", "本地约定格式不正确：", "附件文件缺失：", "附件校验失败："]) {
+    for (const prefix of ["标记已完成前请填写必填字段：", "附件内容已变化：", "附件缺失或大小已变化：", "本地约定格式不正确：", "附件文件缺失：", "附件校验失败：", "来源照片缺失：", "来源照片校验失败：", "附件或来源照片的内部编号无效，备份未完成："]) {
       if (normalized.startsWith(prefix)) return en[prefix] + normalized.slice(prefix.length);
     }
     for (const prefix of ["以下附件在实验库中缺失，备份未完成：", "附件校验值不一致，备份未完成：", "备份未完成："]) {

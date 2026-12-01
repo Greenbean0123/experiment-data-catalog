@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.cookiejar import CookieJar
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
@@ -990,15 +992,17 @@ store.add_file("", "unfinished.csv", "XRD", io.BytesIO(b"1,2"), 3,
         source_id = "1" * 32
         folder = self.store.data / "review-sources"
         folder.mkdir()
-        (folder / source_id).write_bytes(b"test source bytes")
+        photo = b"test source bytes"
+        (folder / source_id).write_bytes(photo)
         with self.store.connect() as db:
-            db.execute("INSERT INTO review_sources VALUES (?,?,?,?)", (source_id, "notebook.jpg", "image/jpeg", "hash"))
+            db.execute("INSERT INTO review_sources VALUES (?,?,?,?)",
+                       (source_id, "notebook.jpg", "image/jpeg", hashlib.sha256(photo).hexdigest()))
         path, mime = self.store.review_source(source_id)
-        self.assertEqual((path.read_bytes(), mime), (b"test source bytes", "image/jpeg"))
+        self.assertEqual((path.read_bytes(), mime), (photo, "image/jpeg"))
         destination = self.store.data / "backup.zip"
         self.store.backup(destination)
         with zipfile.ZipFile(destination) as archive:
-            self.assertEqual(archive.read("data/review-sources/" + source_id), b"test source bytes")
+            self.assertEqual(archive.read("data/review-sources/" + source_id), photo)
 
     def test_notebook_missing_data_review_stays_visible_after_record_creation(self):
         review_id = "2" * 32
@@ -1809,6 +1813,38 @@ store.add_file("", "unfinished.csv", "XRD", io.BytesIO(b"1,2"), 3,
         self.assertEqual((preview["labels"], preview["points"]), (["angle", "observed"], [[1, 2], [4, 5]]))
         selected = self.store.preview(file_id, 4, 2)
         self.assertEqual((selected["labels"], selected["points"]), (["fitted", "angle"], [[3, 1], [6, 4]]))
+
+    def test_preview_reports_numeric_segments_after_instrument_remarks(self):
+        for delimiter_table, separator in ((False, " "), (True, ","), (True, "\t")):
+            with self.subTest(separator=separator):
+                source = "\n".join(separator.join(row) for row in (
+                    ("angle", "intensity"), ("1", "2"), ("3", "4"), ("instrument", "remark"),
+                    ("5", "6"), ("7", "8"),
+                )).encode("utf-8")
+                preview = server.text_file_preview(source, delimiter_table, None, None)
+                self.assertEqual(preview["points"], [[1, 2], [3, 4]])
+                self.assertEqual(preview["total_data_rows"], 2)
+                self.assertTrue(preview["multi_segment"])
+                self.assertFalse(preview["truncated"])
+        source = b"1 2\n3 4\nInstrument paused\n"
+        self.assertFalse(server.text_file_preview(source, False, None, None)["multi_segment"])
+        with patch.object(server, "MAX_PREVIEW_ROWS", 2):
+            distant = source + b"Remark\n" * 52 + b"5 6\n"
+            self.assertFalse(server.text_file_preview(distant, False, None, None)["multi_segment"])
+
+    def test_preview_matches_background_to_observed_axis_at_any_column(self):
+        def background(content, x=None, y=None):
+            preview = server.text_file_preview(content, True, x, y)
+            return preview["points"], preview["background"], preview["background_column"]
+
+        shifted = b"label,2theta,yobs,ycalc,ydiff,BKG\na,10,5,4,1,2\nb,11,8,6,2,3\n"
+        self.assertEqual(background(shifted), ([[10, 5], [11, 8]], [2, 3], "BKG"))
+        self.assertEqual(background(shifted, 1, 3), ([[10, 4], [11, 6]], [], ""))
+        self.assertEqual(background(shifted, 1, 4), ([[10, 1], [11, 2]], [], ""))
+        self.assertEqual(background(shifted, 1, 5), ([[10, 2], [11, 3]], [], ""))
+        self.assertEqual(background(shifted, 5, 2), ([[2, 5], [3, 8]], [], ""))
+        early = b"2theta,y_bkg,yobs\n10,2,5\n11,3,8\n"
+        self.assertEqual(background(early, 0, 2), ([[10, 5], [11, 8]], [2, 3], "y_bkg"))
 
     def test_large_selection_cleans_up_temp_table_after_binding_error(self):
         selected = self.store.save({"sample_id": "Selected record"})
@@ -2766,6 +2802,35 @@ class HTTPTests(unittest.TestCase):
             self.assertFalse(any(part in name for name in source.namelist()
                                  for part in ("/data/", "/research/", "/.test-tools/", ".log")))
 
+    def test_source_zip_download_and_package_match_after_source_mtime_changes(self):
+        import package_app
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            originals = {"数据.txt": b"first\r\nsecond\r\n", "a.txt": b"third\n"}
+            for name, data in originals.items():
+                (root / name).write_bytes(data)
+            with patch.object(package_app, "ROOT", root), patch.object(package_app, "FILES", tuple(originals)):
+                destination = package_app.package()
+                packaged = destination.read_bytes()
+                self.assertEqual(self.request("/api/source.zip")[:2], (200, packaged))
+                for name in originals:
+                    os.utime(root / name, (1234567890, 1234567890))
+                self.assertEqual(package_app.package().read_bytes(), packaged)
+                self.assertEqual(self.request("/api/source.zip")[:2], (200, packaged))
+                self.assertEqual(list(destination.parent.iterdir()), [destination])
+                with patch.object(package_app, "write_source_zip", side_effect=OSError("Interrupted package")):
+                    with self.assertRaisesRegex(OSError, "Interrupted package"):
+                        package_app.package()
+                self.assertEqual(destination.read_bytes(), packaged)
+                self.assertEqual(list(destination.parent.iterdir()), [destination])
+            with zipfile.ZipFile(io.BytesIO(packaged)) as archive:
+                self.assertEqual(archive.namelist(), [f"{package_app.PACKAGE_NAME}/{name}" for name in originals])
+                for info, data in zip(archive.infolist(), originals.values()):
+                    self.assertEqual(archive.read(info), data)
+                    self.assertEqual((info.date_time, info.create_system, info.external_attr, info.compress_type),
+                                     ((2026, 1, 1, 0, 0, 0), 3, 0o644 << 16, zipfile.ZIP_DEFLATED))
+
     def test_custom_catalog_endpoints_and_origin_boundary(self):
         for endpoint, name, key in (("projects", "HTTP project", "project"), ("categories", "UV-Vis", "kind")):
             self.assertEqual(self.request("/api/" + endpoint, {"name": name}, "POST", "https://example.com")[0], 403)
@@ -3084,6 +3149,32 @@ class Milestone3Tests(unittest.TestCase):
         self.store.record_zip_backup({"records": 13, "files": 4, "bytes": 20})
         self.assertEqual(changed()["backup"]["last"]["kind"], "zip")
 
+    def test_compact_experiments_preserve_revision_with_a_distinct_etag(self):
+        template = {"project_id": "default", "name": "Earlier", "fields": []}
+        previous = self.store.save_template({**template, "revision": 0})
+        record = self.store.save({"sample_id": "Compact experiment"})
+        current = self.store.save_template({**template, "name": "Current", "revision": 1})
+        route = "/api/experiments"
+        status, data, headers = self.request(route)
+        self.assertEqual(status, 200)
+        full, full_etag = json.loads(data), headers["ETag"]
+        self.assertEqual(full["experiments"][0]["template"], previous)
+
+        compact_route = route + "?compact=1"
+        status, data, headers = self.request(compact_route, headers={"If-None-Match": full_etag})
+        self.assertEqual(status, 200)
+        compact, compact_etag = json.loads(data), headers["ETag"]
+        self.assertNotEqual(compact_etag, full_etag)
+        self.assertEqual(compact["templates"]["default"], current)
+        self.assertEqual(compact["template_versions"]["default"]["1"], previous)
+        full["experiments"][0].pop("template")
+        self.assertEqual(compact, full)
+        self.assertEqual(compact["experiments"][0]["lab_data"]["template_revision"], 1)
+        self.assertEqual(self.request(compact_route, headers={"If-None-Match": compact_etag})[:2], (304, b""))
+        self.assertEqual(self.request(route, headers={"If-None-Match": compact_etag})[0], 200)
+        self.assertEqual(self.request(route + "?compact=0", headers={"If-None-Match": full_etag})[0], 304)
+        self.assertEqual(self.store.list(ids=[record])[0]["template"], previous)
+
     def test_expanded_file_preview_http_types_headers_and_input_bounds(self):
         record = self.store.save({"sample_id": "Document previews"})
 
@@ -3148,6 +3239,27 @@ class Milestone3Tests(unittest.TestCase):
         self.assertEqual(status, 200)
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             self.assertEqual(archive.read("data/files/" + key), body)
+
+    def test_zip_backup_rejects_missing_and_same_size_corrupted_review_sources(self):
+        content = b"review source photo"
+        key, name = "1" * 32, "实验本.jpg"
+        with self.store.connect() as db:
+            db.execute("INSERT INTO review_sources VALUES (?,?,?,?)",
+                       (key, name, "image/jpeg", hashlib.sha256(content).hexdigest()))
+        path = self.store.data / "review-sources" / key
+        path.parent.mkdir()
+        route = "/api/backup.zip"
+        self.assertEqual(self.request_json(route, status=409), {"error": f"来源照片缺失：{name}"})
+        path.write_bytes(content[::-1])
+        self.assertEqual(self.request_json(route, status=409), {"error": f"来源照片校验失败：{name}"})
+        self.assertIsNone(self.store.backup_status()["last"])
+        path.write_bytes(content)
+        status, data, _ = self.request(route)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            member = archive.getinfo(f"data/review-sources/{key}")
+            self.assertEqual(member.compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(archive.read(member), content)
 
     def test_project_rename_and_onboarding(self):
         before = self.request_json("/api/experiments")
@@ -3871,6 +3983,63 @@ class Milestone3Tests(unittest.TestCase):
         }, "POST")
         self.assertEqual([row["row"] for row in preview["rows"]], [4, 5, 8])
         self.assertEqual(preview["rows"][0]["errors"], ["第 4 行 温度 不是有效的数值。"])
+
+    def test_record_import_rejects_uncached_xlsx_formulas_only_in_mapped_columns(self):
+        baseline = self.store.save({"sample_id": "AB-I-300_start", "temperature": 200})
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as book:
+            book.writestr("xl/workbook.xml", '<workbook xmlns:r="urn:relationships">'
+                          '<sheets><sheet name="Samples" r:id="r1"/></sheets></workbook>')
+            book.writestr("xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="r1" Type="urn:/worksheet" '
+                          'Target="worksheets/sheet.xml"/></Relationships>')
+            book.writestr("xl/worksheets/sheet.xml", """
+                <worksheet><sheetData>
+                <row r="3"><c r="A3" t="str"><v>Sample ID</v></c><c r="B3" t="str"><v>Temperature</v></c>
+                    <c r="C3" t="str"><v>Notes</v></c></row>
+                <row r="5"><c r="A5" t="str"><v>AB-I-300_uncached</v></c><c r="B5"><f>225+5</f></c></row>
+                <row r="6"><c r="A6" t="str"><v>AB-I-300_empty_cache</v></c><c r="B6"><f>225+5</f><v/></c></row>
+                <row r="7"><c r="A7" t="str"><v>AB-I-300_cached</v></c><c r="B7"><f>225+5</f><v>230</v></c>
+                    <c r="C7" t="str"><f>""</f><v/></c></row>
+                <row r="8"><c r="A8" t="str"><v>AB-I-300_blank</v></c><c r="B8"/></row>
+                <row r="9"><c r="A9" t="str"><v>AB-I-300_start</v></c><c r="B9"><f>225+5</f></c></row>
+                <row r="10"><c r="C10" t="str"><f>"Notes"</f></c></row>
+                </sheetData></worksheet>
+            """)
+        upload = self.parse_upload("Formulas.xlsx", buffer.getvalue())
+        self.assertEqual(upload["rows"][0], ["AB-I-300_uncached", "", ""])
+        self.assertEqual(upload["rows"][2], ["AB-I-300_cached", "230", ""])
+        self.assertEqual(upload["rows"][-1], ["", "", ""])
+        body = {"upload_id": upload["upload_id"], "project_id": "default", "existing": "skip",
+                "mapping": {"0": "sample_id", "1": "temperature", "2": "notes"}}
+        preview, commit = ("/api/import/records/" + action for action in ("preview", "commit"))
+        for language in ("zh", "en"):
+            with self.subTest(language=language):
+                payload = {**body, "lang": language}
+                view = self.request_json(preview, payload, "POST")
+                self.assertEqual(view["counts"], {"create": 2, "skip": 0, "error": 4})
+                rows = {row["row"]: row for row in view["rows"]}
+                self.assertEqual(set(rows), set(range(2, 8)))
+                for number, zh, en in ((2, "温度", "Temperature"), (3, "温度", "Temperature"),
+                                        (6, "温度", "Temperature"), (7, "备注", "Notes")):
+                    message = (f"第 {number} 行 {zh}：含未缓存的公式结果，请先在 Excel 中保存计算结果后再导入。"
+                               if language == "zh" else f"Row {number}: {en}: Contains an uncached spreadsheet formula; "
+                               "save calculated values in Excel before importing.")
+                    if number == 7:
+                        sample_error = ("第 7 行 样品编号：请填写样品编号。" if language == "zh"
+                                        else "Row 7: Sample ID: Enter a sample ID.")
+                        self.assertEqual(rows[number]["errors"], [sample_error, message])
+                    else:
+                        self.assertEqual(rows[number]["errors"], [message])
+                self.assertEqual((rows[4]["values"]["temperature"], rows[5]["values"]["temperature"]), (230, 200))
+                failure = self.request_json(commit, {**payload, "token": view["token"]}, "POST", 400)
+                self.assertEqual(failure, {"error": "还有 4 行有错误，请修正后再导入。" if language == "zh"
+                                           else "Fix errors in 4 rows before importing."})
+                self.assertEqual([row["id"] for row in self.store.list()], [baseline])
+
+        ignored = {**body, "mapping": {"0": "sample_id", "1": "", "2": ""}}
+        view = self.request_json(preview, ignored, "POST")
+        self.assertEqual(view["counts"], {"create": 4, "skip": 1, "error": 0})
+        self.assertEqual(self.request_json(commit, {**ignored, "token": view["token"]}, "POST", 201)["created"], 4)
 
     def import_payload(self, targets, rows, project="default", existing="skip"):
         source = io.StringIO(newline="")
@@ -5319,6 +5488,76 @@ class DataSafetyTests(unittest.TestCase):
         self.assertEqual({path.name: self.store.file_digest(path) for path in history.iterdir()}, previous_history)
         self.assertEqual(marker.read_bytes(), previous_marker)
 
+    def test_folder_backup_recovers_conventions_after_post_database_publication_failure(self):
+        real_replace, real_unlink = os.replace, Path.unlink
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                source = Store(self.root / f"source-{remove}")
+                source.save({"sample_id": "Generation 1"})
+                settings = source.save_local_catalog({"revision": "", "catalog": {"notebook_prefixes": ["AB"]}})
+                target = self.root / f"backup-{remove}"
+                mirror = target / "data"
+                catalog = mirror / server.LOCAL_CATALOG
+                source.folder_backup(target)
+                before = catalog.read_bytes()
+                source.save({"sample_id": "Generation 2"})
+                original = source.data / server.LOCAL_CATALOG
+                if remove:
+                    original.unlink()
+                    expected, prefixes = None, []
+                else:
+                    source.save_local_catalog({"revision": settings["revision"], "catalog": {"notebook_prefixes": ["CD"]}})
+                    expected, prefixes = original.read_bytes(), ["CD"]
+
+                def replace(path, destination):
+                    if not remove and destination == catalog:
+                        raise PermissionError("conventions locked")
+                    return real_replace(path, destination)
+
+                def unlink(path, *args, **kwargs):
+                    if remove and path == catalog:
+                        raise PermissionError("conventions locked")
+                    return real_unlink(path, *args, **kwargs)
+
+                with patch.object(server.os, "replace", side_effect=replace), patch.object(Path, "unlink", unlink):
+                    with self.assertRaisesRegex(PermissionError, "conventions locked"):
+                        source.folder_backup(target)
+                    self.assertEqual(catalog.read_bytes(), before)
+                    locked = Store(mirror)
+                    self.assertEqual({row["sample_id"] for row in locked.list()}, {"Generation 1", "Generation 2"})
+                    self.assertEqual(locked.get_local_catalog()["catalog"]["notebook_prefixes"], prefixes)
+                    self.assertEqual(locked.snapshot_database(self.root / f"locked-{remove}.sqlite3")[3], expected)
+                    self.assertEqual(catalog.read_bytes(), before)
+                recovered = Store(mirror)
+                self.assertEqual(recovered.notebook_prefixes(), prefixes)
+                self.assertEqual(recovered.local_catalog_bytes(), expected)
+                with recovered.connect() as db:
+                    self.assertIsNone(db.execute("SELECT value FROM app_settings WHERE key='pending_local_catalog'").fetchone())
+
+    def test_folder_backup_history_preserves_snapshots_with_same_second_or_timestamp(self):
+        target = self.root / "mirror"
+        timestamp = server.datetime(2026, 12, 1, 4, 5, 6, 123456, tzinfo=server.timezone.utc)
+        with patch.object(server, "datetime", wraps=server.datetime) as clock:
+            for version, instant in enumerate((timestamp, timestamp, timestamp.replace(microsecond=123457)), 1):
+                clock.now.return_value = instant
+                self.store.save({"sample_id": f"Record {version}"})
+                self.store.folder_backup(target)
+        history = target / "db-history"
+        generations = {"experiments-20261201T040506123456Z.sqlite3": 1,
+                       "experiments-20261201T040506123456Z-2.sqlite3": 2,
+                       "experiments-20261201T040506123457Z.sqlite3": 3}
+        self.assertEqual({path.name for path in history.iterdir()}, set(generations))
+        for name, count in generations.items():
+            path = history / name
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM experiments").fetchone()[0], count)
+            os.utime(path, (1234567890 + count, 1234567890 + count))
+        with patch.object(server, "DB_HISTORY_KEEP", 2):
+            self.store.folder_backup(target)
+        remaining = {path.name for path in history.iterdir()}
+        self.assertEqual(len(remaining), 2)
+        self.assertEqual(remaining.intersection(generations), {"experiments-20261201T040506123457Z.sqlite3"})
+
     def test_folder_backup_failed_or_corrupted_history_copy_keeps_previous_generation(self):
         old = self.store.save_local_catalog({"revision": "", "catalog": {"notebook_prefixes": ["AB"]}})
         self.store.save({"sample_id": "Previous sample"})
@@ -5478,21 +5717,94 @@ class DataSafetyTests(unittest.TestCase):
             self.store.backup_target(str(unrelated))
         self.assertEqual(self.store.backup_target(str(self.root / "fresh")), (self.root / "fresh").resolve())
 
+    def link_backup_directory(self, path, destination):
+        if os.name == "nt":
+            result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(path), str(destination)],
+                                    timeout=5, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            path.symlink_to(destination, target_is_directory=True)
+        self.assertEqual(path.resolve(), destination.resolve())
+
     def test_folder_backup_rejects_a_data_link_into_the_live_catalog(self):
         for index, destination in enumerate((self.store.data, self.store.files)):
             with self.subTest(destination=destination):
                 target = self.root / f"linked backup {index}"
                 target.mkdir()
                 mirror = target / "data"
-                if os.name == "nt":
-                    result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(mirror), str(destination)],
-                                            timeout=5, capture_output=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                else:
-                    mirror.symlink_to(destination, target_is_directory=True)
-                self.assertEqual(mirror.resolve(), destination.resolve())
-                with self.assertRaisesRegex(Problem, "备份文件夹不能是当前实验库"):
+                self.link_backup_directory(mirror, destination)
+                with self.assertRaisesRegex(Problem, "备份目录包含符号链接或重定向路径"):
                     self.store.backup_target(str(target))
+
+    def test_folder_backup_rejects_redirected_target_and_managed_directories(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        sentinel = outside / "sentinel"
+        sentinel.write_bytes(b"untouched")
+        locations = (".", "data", "data/files", "data/review-sources", "db-history", "ancestor")
+        for index, relative in enumerate(locations):
+            with self.subTest(relative=relative):
+                target = self.root / f"backup-{index}"
+                if relative == "ancestor":
+                    path = self.root / "parent-link"
+                    target = path / "child"
+                else:
+                    path = target / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                self.link_backup_directory(path, outside)
+                for backup in (lambda: self.store.backup_target(str(target)), lambda: self.store.folder_backup(target)):
+                    with self.assertRaisesRegex(Problem, "备份目录包含符号链接或重定向路径") as rejected:
+                        backup()
+                    self.assertEqual(rejected.exception.status, 400)
+                self.assertEqual(list(outside.iterdir()), [sentinel])
+                self.assertEqual(sentinel.read_bytes(), b"untouched")
+
+    def test_folder_backup_rejects_reparse_files_including_existing_attachment_and_staging_path(self):
+        _, file_id = self.add("Attachment", "scan.csv", b"data")
+        photo_id = "a" * 32
+        photos = self.store.data / "review-sources"
+        photos.mkdir()
+        (photos / photo_id).write_bytes(b"data")
+        with self.store.connect() as db:
+            db.execute("INSERT INTO review_sources VALUES (?,?,?,?)",
+                       (photo_id, "photo.jpg", "image/jpeg", hashlib.sha256(b"data").hexdigest()))
+        locations = ("data/.catalog.lock", "data/local-catalog.json", "data/experiments.sqlite3",
+                     "data/experiments.sqlite3-journal", "RESTORE.txt", f"data/files/{file_id}",
+                     f"data/files/.part-{file_id}", f"data/review-sources/{photo_id}")
+        real_lstat = os.lstat
+        for index, relative in enumerate(locations):
+            with self.subTest(relative=relative):
+                target = self.root / f"backup-{index}"
+                path = target / relative
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"data")
+
+                def lstat(candidate, *args, **kwargs):
+                    if candidate == path:
+                        return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400)
+                    return real_lstat(candidate, *args, **kwargs)
+
+                with patch.object(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400, create=True), patch.object(os, "lstat", lstat):
+                    with self.assertRaisesRegex(Problem, "备份目录包含符号链接或重定向路径") as rejected:
+                        self.store.folder_backup(target)
+                self.assertEqual(rejected.exception.status, 400)
+                self.assertEqual(path.read_bytes(), b"data")
+                self.assertFalse((target / server.BACKUP_MARKER).exists())
+
+    def test_folder_backup_rejects_invalid_attachment_and_review_source_ids(self):
+        _, file_id = self.add("Attachment", "scan.csv", b"data")
+        target = self.root / "backup"
+        with self.store.connect() as db:
+            db.execute("UPDATE files SET id=? WHERE id=?", ("bad-id", file_id))
+        with self.assertRaisesRegex(Problem, "内部编号无效.*scan.csv"):
+            self.store.folder_backup(target)
+        with self.store.connect() as db:
+            db.execute("UPDATE files SET id=? WHERE id=?", (file_id, "bad-id"))
+            db.execute("INSERT INTO review_sources VALUES (?,?,?,?)",
+                       ("bad-id", "photo.jpg", "image/jpeg", hashlib.sha256(b"data").hexdigest()))
+        with self.assertRaisesRegex(Problem, "内部编号无效.*photo.jpg"):
+            self.store.folder_backup(target)
+        self.assertFalse((target / "data" / self.store.db.name).exists())
 
     def test_backup_http_reports_progress_and_allows_one_backup_at_a_time(self):
         self.add("H-1", "a.csv", b"1,2\n")

@@ -1,5 +1,6 @@
 """Build a clean distribution using an explicit allowlist; no experimental data."""
 from pathlib import Path
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
@@ -15,18 +16,31 @@ FILES = ("server.py", "web/index.html", "web/app.js", "web/style.css", "web/i18n
          "licenses/mpdecimal-2.5.1.txt", "licenses/zlib-1.3.1.txt", "licenses/zlib-1.3.2.txt")
 
 
+def write_source_zip(destination_or_file):
+    with zipfile.ZipFile(destination_or_file, "w") as archive:
+        for name in FILES:
+            member = zipfile.ZipInfo(PACKAGE_NAME + "/" + name, (2026, 1, 1, 0, 0, 0))
+            member.create_system = 3
+            member.external_attr = 0o644 << 16
+            member.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(member, (ROOT / name).read_bytes())
+
+
 def package():
     destination = ROOT / "dist" / (PACKAGE_NAME + "-local.zip")
     destination.parent.mkdir(exist_ok=True)
-    temporary = destination.with_suffix(".tmp")
-    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name in FILES:
-            archive.write(ROOT / name, PACKAGE_NAME + "/" + name)
-    with zipfile.ZipFile(temporary) as archive:
-        assert set(archive.namelist()) == {PACKAGE_NAME + "/" + name for name in FILES}
-        assert not any("/data/" in name or "/research/" in name for name in archive.namelist())
-        assert archive.testzip() is None
-    temporary.replace(destination)
+    with tempfile.NamedTemporaryFile(prefix=f".{destination.name}.", suffix=".tmp",
+                                     dir=destination.parent, delete=False) as output:
+        temporary = Path(output.name)
+    try:
+        write_source_zip(temporary)
+        with zipfile.ZipFile(temporary) as archive:
+            assert set(archive.namelist()) == {PACKAGE_NAME + "/" + name for name in FILES}
+            assert not any("/data/" in name or "/research/" in name for name in archive.namelist())
+            assert archive.testzip() is None
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
     return destination
 
 

@@ -12,11 +12,23 @@ const scripts = ["i18n.js", "app.js"].map(name => fs.readFileSync(path.join(__di
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 const sample = (id, fields = {}) => ({id, sample_id: id, experiment_no: id, project_id: "default", project_name: "默认项目", series: "示例系列", experiment_date: "", precursor: "PA12", temperature: 250, duration: 60, solvent: "ODE", ligand: "OA", material_amounts: [], notes: "中文原始记录，不应被翻译", status: "待补全", archived: false, extra_conditions: [], files: [], revision: 1, updated_at: "2026-11-14T12:00:00Z", ...fields});
 
-async function boot({savedLanguage, savedTheme, savedProject, savedOrder, systemDark = false, mobile = false, unavailableStorage = false, offline = false, desktop = false, pywebviewApi = null, extraRows = [], extraProjects = [], extraKinds = [], previewHandler, conditionHandler, readHandler, recordHandler, sharedHandler, bulkHandler, workflowHandler, backupHandler, attachmentHandler, settingsHandler, m3Handler, exportHandler, deleteError, statusError, savedConditions = {}} = {}) {
+function pickUploadFiles(w, input, ...files) {
+  Object.defineProperties(input, {
+    files: {configurable: true, value: files},
+    value: {configurable: true, get: () => files[0]?.name || "", set(value) {
+      assert.equal(value, "");
+      delete input.files;
+      delete input.value;
+    }}
+  });
+  input.dispatchEvent(new w.Event("change", {bubbles: true}));
+}
+
+async function boot({savedLanguage, savedTheme, savedProject, savedOrder, systemDark = false, mobile = false, unavailableStorage = false, offline = false, desktop = false, withStyles = false, pywebviewApi = null, extraRows = [], extraProjects = [], extraKinds = [], previewHandler, conditionHandler, readHandler, recordHandler, sharedHandler, bulkHandler, workflowHandler, backupHandler, attachmentHandler, settingsHandler, m3Handler, exportHandler, deleteError, statusError, savedConditions = {}} = {}) {
   const console = new VirtualConsole();
   const errors = [];
   console.on("jsdomError", error => errors.push(error));
-  const dom = new JSDOM(html, {url: "http://127.0.0.1:8765/" + (desktop ? "?desktop=1" : ""), runScripts: "outside-only", pretendToBeVisual: true, virtualConsole: console});
+  const dom = new JSDOM(html, {url: "http://catalog.test/" + (desktop ? "?desktop=1" : ""), runScripts: "outside-only", pretendToBeVisual: true, virtualConsole: console});
   const w = dom.window, rows = [sample("A", {files: [{id: "f1", name: "pattern.csv", kind: "XRD", size: 10, sha256: "1234567890abcdef", source: "local source"}]}), sample("ZERO", {temperature: 0, duration: 0, files: [{id: "f2", name: "spectrum.csv", kind: "NMR", size: 10, sha256: "1234567890abcdef", source: ""}]}), sample("ARCHIVED", {archived: true})];
   const writes = [], confirmations = [], scrollCalls = [];
   const projects = [{id: "default", name: "默认项目"}, ...extraProjects], kinds = ["XRD", "NMR", "TEM", "SEM", "XPS", "DFT", "其他", ...extraKinds];
@@ -42,6 +54,12 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
   if (savedOrder) w.localStorage.setItem("catalog-experiment-order", savedOrder);
   if (savedProject !== undefined) w.localStorage.setItem("catalog-project", savedProject);
   if (unavailableStorage) Object.defineProperty(w, "localStorage", {get() {throw new Error("Unavailable");}});
+  if (withStyles) {
+    const style = w.document.createElement("style");
+    style.textContent = fs.readFileSync(path.join(__dirname, "web/style.css"), "utf8");
+    w.document.head.append(style);
+    Object.defineProperty(w.document.getElementById("catalog-style"), "sheet", {value: style.sheet});
+  }
   w.fetch = async (url, options = {}) => {
     if (typeof url === "string" && url.startsWith("api/")) url = "/" + url;  // The page uses relative URLs under /s/{instance}/.
     if (offline) throw new Error("Offline");
@@ -67,7 +85,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     }
     if (!options.method || options.method === "GET") {
       const catalog = structuredClone({experiments: rows, projects, kinds, condition_options, translations, conventions: localCatalog});
-      return readHandler ? readHandler(catalog, options) : {ok: true, json: async () => catalog};
+      return readHandler ? readHandler(catalog, options, url) : {ok: true, json: async () => catalog};
     }
     if (options.method === "POST" && url.includes("/files?")) {
       const kind = new URL(url, w.location.origin).searchParams.get("kind");
@@ -539,6 +557,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
   const imported = await boot({savedLanguage: "en", extraRows: [dataset]});
   try {
     const {$, w, writes} = imported;
+    $("dashboard-records-tab").click();
     $("search").value = "reference materials";
     $("search").dispatchEvent(new w.Event("input", {bubbles: true}));
     assert.equal($("records").children.length, 1);
@@ -560,6 +579,41 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     const option = [...$("series-options").options].find(option => option.dataset.value === dataset.series);
     assert.equal(option.value, "Reference materials");
   } finally { imported.dom.window.close(); }
+  {
+    let reads = 0;
+    const env = await boot({readHandler: catalog => { reads++; return {ok: true, json: async () => catalog}; }});
+    try {
+      const {$, w, rows} = env;
+      assert.ok($("dashboard-condition-rows").firstElementChild);
+      assert.equal($("records").children.length, 0);
+      assert.equal($("experiment-list").children.length, 0);
+      $("select-visible").click();
+      assert.match($("selection-count").textContent, /2/);
+      const overviewCard = $("dashboard-condition-rows").firstElementChild;
+      $("dashboard-records-tab").click();
+      assert.equal($("records").children.length, 2, "List tab builds records synchronously");
+      const listRow = $("records").firstElementChild;
+      assert.equal($("dashboard-condition-rows").firstElementChild, overviewCard);
+      assert.equal($("experiment-list").children.length, 0);
+      $("experiment-view").click();
+      assert.ok($("experiment-list").querySelector("[data-workspace-key]"));
+      rows.push(sample("NEW"));
+      w.dispatchEvent(new w.Event("focus"));
+      await flush();
+      const workspaceItem = $("experiment-list").querySelector('[data-workspace-key="experiment:default:new"]');
+      assert.ok(workspaceItem);
+      assert.equal($("stat-total").textContent, "3");
+      assert.equal($("records").firstElementChild, listRow, "Workspace refresh must not rebuild the hidden list");
+      assert.equal($("dashboard-condition-rows").firstElementChild, overviewCard, "Workspace refresh must not rebuild Overview cards");
+      $("active-view").click();
+      assert.notEqual($("dashboard-condition-rows").firstElementChild, overviewCard);
+      assert.equal($("records").firstElementChild, listRow);
+      $("dashboard-records-tab").click();
+      assert.equal($("records").children.length, 3);
+      assert.equal($("experiment-list").querySelector('[data-workspace-key="experiment:default:new"]'), workspaceItem);
+      assert.equal(reads, 2, "View switching uses the existing catalog response");
+    } finally { env.dom.window.close(); }
+  }
   const seriesEditor = await boot({savedLanguage: "en", extraRows: [sample("ENGLISH", {series: "Example series"}), sample("TIME", {series: "时间系列"})]});
   try {
     const {$, w, writes} = seriesEditor, form = $("record-form");
@@ -605,6 +659,8 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     const group = () => w.document.querySelector('[data-experiment="XY-III-352"]');
     assert.equal($("stat-total").textContent, "3");
     assert.match($("result-count").textContent, /Experiments: 3 · Samples: 4 · Datasets: 0/);
+    assert.equal(group(), null, "Overview does not build the record list");
+    $("dashboard-records-tab").click();
     assert.match(group().textContent, /Multiple values/);
     assert.equal(group().querySelector("[data-expand]").getAttribute("aria-expanded"), "false");
     group().querySelector("[data-expand]").click();
@@ -653,6 +709,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     assert.equal($("stat-total").textContent, "2");
     assert.equal($("stat-samples").textContent, "2");
     assert.equal($("stat-files").textContent, "2");
+    $("dashboard-records-tab").click();
     $("project-select").value = "catalysis"; change("project-select");
     assert.equal($("stat-total").textContent, "1");
     assert.equal($("stat-files").textContent, "1");
@@ -691,8 +748,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     w.document.querySelector('[data-open="second-project"]').click();
     assert.equal($("detail-project").textContent, "Catalysis");
     const fileInput = $("upload-files"), file = new w.File(["data"], "spectrum.txt");
-    Object.defineProperty(fileInput, "files", {value: [file]});
-    fileInput.dispatchEvent(new w.Event("change", {bubbles: true}));
+    pickUploadFiles(w, fileInput, file);
     $("add-upload-kind").click(); await submitCatalog("Raman");
     assert.equal($("catalog-dialog").open, true);
     assert.match($("catalog-error").textContent, /already exists/);
@@ -702,8 +758,8 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     assert.equal($("upload-files"), fileInput, "Adding a category must preserve the chosen files");
     $("language-switch").click(); $("language-switch").click();
     assert.equal($("upload-kind").value, 'UV-Vis <custom>');
-    assert.equal($("upload-files").files[0], file);
-    assert.equal($("file-selection").textContent, "1 files selected");
+    assert.equal($("upload-files").files.length, 0, "The selection is held in the sample queue");
+    assert.equal($("file-selection").textContent, "Selected files: 1");
     assert([...$("filter-kind").options].some(option => option.value === 'UV-Vis <custom>'));
     assert.equal($("upload-kind").querySelector("custom"), null);
     assert.equal([...$("upload-kind").options].find(option => option.value === "温度").textContent, "温度");
@@ -728,6 +784,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
   const translated = await boot({savedLanguage: "en", extraRows: [sample("IMPORTED-NOTES", {notes: rawNotes})]});
   try {
     const {$, w, writes} = translated;
+    $("dashboard-records-tab").click();
     w.document.querySelector('[data-expand="experiment:default:imported-notes"]').click();
     w.document.querySelector('[data-open="IMPORTED-NOTES"]').click();
     assert.match($("detail-notes").textContent, /^Bulk import/);
@@ -1348,6 +1405,97 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     method("file").click(); await flush(); await flush();
     assert.match($("workspace-preview").textContent, /1 条曲线减去文件中的 bkg 列/);
   } finally { fileBkg.dom.window.close(); }
+  {
+    const angles = Array.from({length: 12}, (_, index) => [index * 5, 10 + index]);
+    const scans = {
+      angle: {points: angles, labels: ["2theta", "yobs"], background: angles.map(() => 2), background_column: "ybkg", multi_segment: true},
+      q: {points: [[2, 40], [5, 50]], labels: ["q (1/Å)", "counts"]},
+      cv: {points: [[0, 10], [5, 100], [1, 20], [2, 30], [6, 4]], labels: ["V", "mA"]}
+    };
+    const env = await boot({
+      savedLanguage: "en", withStyles: true, extraKinds: ["CV"], extraRows: [sample("CURVES", {files: Object.keys(scans).map(id => ({
+        id, name: id + ".xy", kind: id === "cv" ? "CV" : "XRD", size: 10, sha256: "0123456789abcdef"
+      }))})],
+      previewHandler: url => ({ok: true, json: async () => ({rows: [], truncated: false, ...scans[url.split("/")[3]]})})
+    });
+    try {
+      const {$, w} = env, area = $("workspace-preview");
+      const find = selector => area.querySelector(selector);
+      const tip = () => find(".plot-tooltip");
+      const press = (key, shiftKey = false) => {
+        const event = new w.KeyboardEvent("keydown", {key, shiftKey, bubbles: true, cancelable: true});
+        find(".csv-plot").dispatchEvent(event);
+        assert.equal(event.defaultPrevented, true);
+      };
+      const hover = (x, min, max) => {
+        const svg = find(".csv-plot"), [, , width, height] = svg.getAttribute("viewBox").split(" ").map(Number);
+        const baseline = svg.querySelector(".plot-baseline"), l = Number(baseline.getAttribute("x1")), r = Number(baseline.getAttribute("x2"));
+        svg.getBoundingClientRect = () => ({width, height, left: 0, top: 0});
+        find(".preview-panel").getBoundingClientRect = svg.getBoundingClientRect;
+        svg.dispatchEvent(new w.MouseEvent("pointermove", {bubbles: true, clientX: l + (x - min) / (max - min) * (r - l)}));
+      };
+      const file = async id => {
+        $("workspace-file").value = id;
+        $("workspace-file").dispatchEvent(new w.Event("change", {bubbles: true}));
+        await flush();
+      };
+      $("experiment-view").click();
+      $("experiment-list").querySelector('[data-workspace-key="experiment:default:curves"]').click();
+      await flush();
+      assert.match(find(".preview-meta-strip").textContent, /X 2theta · Y yobs.*Points 12.*X range 0–55.*Background: from file \(ybkg\).*normalized/);
+      assert.match(find(".preview-meta-strip .preview-warning").textContent, /first data segment is plotted \(12 points\)/);
+      const svg = find(".csv-plot");
+      assert.equal(svg.hasAttribute("style"), false);
+      assert.equal(svg.tabIndex, 0);
+      svg.focus();
+      assert.equal(w.document.activeElement, svg);
+      assert.equal($("plot-wavelength").value, "", "Wavelength starts unset");
+      press("ArrowRight");
+      assert.equal(tip().querySelector("strong").textContent, "2θ (°) 0");
+      $("plot-wavelength").value = "1.54056";
+      $("plot-wavelength").dispatchEvent(new w.Event("change", {bubbles: true}));
+      assert.doesNotMatch(tip().textContent, /d =/u, "Zero angle has no Bragg spacing");
+      press("ArrowRight");
+      const d = (1.54056 / (2 * Math.sin(5 * Math.PI / 360))).toFixed(4);
+      assert.equal(tip().querySelector("strong").textContent, `2θ (°) 5 · d = ${d} Å`);
+      press("ArrowRight", true);
+      assert.match(tip().textContent, /2θ \(°\) 55/);
+      press("ArrowLeft");
+      assert.match(tip().textContent, /2θ \(°\) 50/);
+      press("Escape");
+      assert.equal(tip().hidden, true);
+      assert.equal(find(".plot-hover").hasAttribute("hidden"), true);
+
+      find('[data-preview-mode="overlay"]').click();
+      await flush();
+      assert.match(find(".preview-warning").textContent, /different X-axis column names \(2θ \(°\) \/ q \(1\/Å\)\)/);
+      assert.match(find(".plot-axis").textContent, /2θ \(°\) \/ q \(1\/Å\)/);
+      assert.equal($("plot-wavelength"), null, "Mixed axes cannot share a wavelength conversion");
+      hover(30, 0, 55);
+      assert.deepEqual([...find(".plot-hover").querySelectorAll(".plot-dot")].map(dot => dot.hasAttribute("hidden")), [false, true]);
+      assert.match(tip().textContent, /q\.xy—Out of range/);
+      hover(3, 0, 55);
+      assert.match(tip().querySelector("strong").textContent, / 3$/);
+      assert.match(tip().textContent, /x = 2.*x = 5/);
+      assert.equal(area.querySelector("[style]"), null);
+      const tipRule = [...$("catalog-style").sheet.cssRules].find(rule => rule.selectorText === ".plot-tooltip");
+      assert(parseFloat(tipRule.style.getPropertyValue("left")) > 4, "Cursor positioning updates the stylesheet rule");
+
+      find('[data-preview-mode="plot"]').click();
+      await flush();
+      assert.equal($("plot-wavelength").value, "1.54056", "Wavelength is remembered across previews");
+      await file("q");
+      assert.equal($("plot-wavelength"), null, "Explicit q axis does not get an XRD wavelength");
+      assert.match(find(".preview-meta-strip").textContent, /Background: SNIP estimate/);
+      await file("cv");
+      assert.match(find(".preview-meta-strip").textContent, /Background retained.*Raw intensity/);
+      hover(5, 0, 6);
+      assert.equal(tip().querySelector("b").textContent, "100");
+      press("ArrowRight");
+      assert.equal(tip().querySelector("strong").textContent, "V 1");
+      assert.equal(tip().querySelector("b").textContent, "20", "Keyboard follows acquisition order through folds");
+    } finally { env.dom.window.close(); }
+  }
   const jump = await boot({savedLanguage: "zh", extraRows: [sample("XY-1-279-a", {experiment_no: "XY-1-279", precursor: "CA18"}), sample("XY-II-268-1min", {experiment_no: "XY-II-268"})]});
   try {
     const {$, w} = jump;
@@ -1356,6 +1504,15 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     $("global-search").value = "compound a18"; $("global-search").dispatchEvent(new w.Event("input"));
     assert.deepEqual([...$("global-results").querySelectorAll("[data-global-key]")].map(item => item.querySelector("strong").textContent), ["XY-I-279"], "Matches normalized precursor and shows canonical number");
     $("global-search").value = "268"; $("global-search").dispatchEvent(new w.Event("input"));
+    assert.equal($("global-search").getAttribute("aria-activedescendant"), "global-option-0");
+    $("global-search").dispatchEvent(new w.KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+    assert.equal($("global-results").hidden, true);
+    assert.equal($("global-search").getAttribute("aria-expanded"), "false");
+    assert.equal($("global-search").hasAttribute("aria-activedescendant"), false);
+    $("global-search").dispatchEvent(new w.KeyboardEvent("keydown", {key: "Enter", bubbles: true}));
+    assert.equal($("experiment-workspace").hidden, true, "Enter cannot activate a closed search result");
+    $("global-search").dispatchEvent(new w.KeyboardEvent("keydown", {key: "ArrowDown", bubbles: true}));
+    assert.equal($("global-results").hidden, false, "An arrow key reopens a search with text");
     $("global-search").dispatchEvent(new w.KeyboardEvent("keydown", {key: "Enter", bubbles: true})); await flush();
     assert.equal($("experiment-workspace").hidden, false);
     assert.equal($("workspace-experiment-title").textContent, "XY-II-268");
@@ -2219,7 +2376,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       assert.ok($("detail-content").querySelector('[data-manage-file="f1"]'), "The destination shows the moved file after the reload");
       // 4. Uploads carry the identity the detail dialog showed.
       const upload = $("upload-files");
-      Object.defineProperty(upload, "files", {value: [new w.File(["1,2"], "extra.csv")], configurable: true});
+      pickUploadFiles(w, upload, new w.File(["1,2"], "extra.csv"));
       $("upload-button").click(); for (let i = 0; i < 4; i++) await flush();
       const sent = new URL(writes.filter(write => write.url.includes("/files?")).at(-1).url, "http://127.0.0.1/");
       assert.equal(sent.searchParams.get("sample_id"), "B");
@@ -2868,7 +3025,8 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     const env = await boot({
       savedLanguage: "en",
       extraProjects: [{id: "oxide", name: "氧化物合成"}],
-      readHandler: (catalog, options) => {
+      readHandler: (catalog, options, url) => {
+        assert.equal(url, "/api/experiments?compact=1");
         const inm = options.headers?.["If-None-Match"] || "";
         etagCalls.push(inm);
         if (inm === '"v1"') return {ok: false, status: 304, headers: {get: k => k === "ETag" ? '"v1"' : ""}};
@@ -2996,7 +3154,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       const dropEvent = new w.Event("drop", {bubbles: true, cancelable: true});
       Object.defineProperty(dropEvent, "dataTransfer", {value: {files: [dropped]}});
       $("workspace-upload-box").dispatchEvent(dropEvent);
-      assert.match($("workspace-file-selection").textContent, /1 file/);
+      assert.match($("workspace-file-selection").textContent, /Selected files: 1 · Target sample: M1/);
 
       const pastedBlob = new w.File(["pngbytes"], "image.png", {type: "image/png"});
       const pasteEvent = new w.Event("paste", {bubbles: true, cancelable: true});
@@ -3004,7 +3162,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
         value: {types: ["Files"], items: [{kind: "file", type: "image/png", getAsFile: () => pastedBlob}], files: [pastedBlob]}
       });
       w.document.dispatchEvent(pasteEvent);
-      assert.match($("workspace-file-selection").textContent, /2 file/, "Ctrl+V appends timestamped screenshot to workspace queue");
+      assert.match($("workspace-file-selection").textContent, /Selected files: 2 · Target sample: M1/, "Ctrl+V appends timestamped screenshot to workspace queue");
 
       rows.find(r => r.id === "M1").files.push({id: "uploaded", name: "paste.png", kind: "XRD", size: 8, sha256: "abcd1234abcd1234", source: ""});
       $("workspace-upload-button").click();
@@ -3017,6 +3175,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
   {
     // Empty project deletion, English lang in record import, and Desktop pywebview.api bridge controls.
     const bridgeCalls = [];
+    let pending = false;
     const reply = (status, body) => ({ok: status < 300, status, json: async () => structuredClone(body)});
     const env = await boot({
       desktop: true,
@@ -3025,9 +3184,9 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       pywebviewApi: {
         get_desktop_info: async () => ({desktop: true, data_dir: "D:\\LabCatalog\\data", has_lab_plot_toolbox: true}),
         pick_folder: async initial => { bridgeCalls.push(["pick_folder", initial]); return "E:\\NewCatalog\\data"; },
-        switch_data_dir: async target => { bridgeCalls.push(["switch_data_dir", target]); return {ok: true, data_dir: target}; },
+        switch_data_dir: async target => { bridgeCalls.push(["switch_data_dir", target]); return {ok: true, pending, data_dir: target}; },
         close_window: async () => { bridgeCalls.push(["close_window"]); },
-        open_attachment_external: async (id, target) => { bridgeCalls.push(["open_external", id, target]); return {ok: true}; }
+        open_attachment_external: async (id, target) => { bridgeCalls.push(["open_external", id, target]); return {ok: true, revealed_only: target === "default"}; }
       },
       backupHandler: () => reply(200, {state: "idle", folder: "D:\\Backups"}),
       settingsHandler: (url, options) => {
@@ -3079,6 +3238,11 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       $("workspace-open-toolbox").click();
       await flush();
       assert.deepEqual(bridgeCalls.at(-1), ["open_external", "f1", "lab-plot-toolbox"]);
+      assert.match($("toast").textContent, /Opened Lab Plot Toolbox/);
+      $("workspace-open-external").click();
+      await flush();
+      assert.deepEqual(bridgeCalls.at(-1), ["open_external", "f1", "default"]);
+      assert.match($("toast").textContent, /selected a read-only copy in Explorer/);
 
       // Backup folder browse
       $("backup-view").click();
@@ -3120,6 +3284,13 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       assert(bridgeCalls.some(c => c[0] === "import_archive_lang" && c[1] === "en"));
 
       // Switch data directory triggers pick_folder -> switch_data_dir -> close_window
+      pending = true;
+      $("switch-data-dir").click();
+      await flush();
+      assert.equal(bridgeCalls.at(-1)[0], "switch_data_dir");
+      assert.equal(bridgeCalls.some(([name]) => name === "close_window"), false);
+      assert.match($("toast").textContent, /The new window is still opening/);
+      pending = false;
       $("switch-data-dir").click();
       for (let i = 0; i < 5; i++) await flush();
       assert.deepEqual(bridgeCalls.slice(-3), [
@@ -3510,15 +3681,14 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       w.document.querySelector('[data-expand="experiment:default:a"]').click();
       w.document.querySelector('[data-open="A"]').click();
       const picked = new w.File(["col1,col2\n1,2"], "picked.csv", {type: "text/csv"});
-      Object.defineProperty($("upload-files"), "files", {value: [picked], configurable: true});
-      $("upload-files").dispatchEvent(new w.Event("change"));
-      assert.match($("file-selection").textContent, /1 file/);
+      pickUploadFiles(w, $("upload-files"), picked);
+      assert.equal($("file-selection").textContent, "Selected files: 1");
 
       dispatchPaste([new w.File(["png1"], "image.png", {type: "image/png"})]);
       dispatchPaste([new w.File(["jpg1"], "image.jpg", {type: "image/jpeg"})]);
       dispatchPaste([new w.File(["png2"], "image.png", {type: "image/png"})]);
       dispatchPaste([new w.File(["<svg/>"], "vector.svg", {type: "image/svg+xml"})]);
-      assert.match($("file-selection").textContent, /4 file/, "Preserves picked file, appends 3 valid pasted images, skips unsupported image/svg+xml");
+      assert.equal($("file-selection").textContent, "Selected files: 4", "Preserves picked file, appends 3 valid pasted images, skips unsupported image/svg+xml");
 
       $("upload-button").click();
       for (let i = 0; i < 8; i++) await flush();
@@ -3537,8 +3707,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       $("experiment-view").click();
       for (let i = 0; i < 3; i++) await flush();
       const wsPicked = new w.File(["10 20"], "ws-picked.xy", {type: "text/plain"});
-      Object.defineProperty($("workspace-upload-files"), "files", {value: [wsPicked], configurable: true});
-      $("workspace-upload-files").dispatchEvent(new w.Event("change"));
+      pickUploadFiles(w, $("workspace-upload-files"), wsPicked);
       dispatchPaste([new w.File(["png3"], "image.png", {type: "image/png"})]);
       $("workspace-upload-button").click();
       for (let i = 0; i < 6; i++) await flush();
@@ -3582,5 +3751,232 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       assert.equal($("workspace-download").getAttribute("href"), `api/files/${encodeURIComponent(evilFileId)}`);
     } finally { env.dom.window.close(); }
   }
-  console.log("UI DOM checks passed: selection, previews, XRD overlays, bilingual drafts, conflicts and lost-response recovery.");
+  {
+    const env = await boot({
+      savedLanguage: "en",
+      extraProjects: [{id: "other", name: "Other"}],
+      extraRows: [sample("A2", {experiment_no: "A", sample_id: "A-second"}), sample("OTHER", {project_id: "other"})]
+    });
+    try {
+      const {$, w, writes} = env;
+      const change = (id, value, type = "change") => {
+        $(id).value = value;
+        $(id).dispatchEvent(new w.Event(type, {bubbles: true}));
+      };
+      const route = hash => {
+        w.history.pushState(null, "", hash);
+        w.dispatchEvent(new w.PopStateEvent("popstate"));
+      };
+      const pick = (id, ...names) => pickUploadFiles(w, $(id), ...names.map(name => new w.File(["contents"], name)));
+      const selected = () => $("workspace-file-selection").textContent;
+      const rejected = async sampleId => {
+        assert.equal(selected(), `Target sample: ${sampleId} · No files selected`);
+        assert.equal($("workspace-upload-files").files.length, 0);
+        $("workspace-upload-button").click();
+        await flush();
+        assert.equal(writes.length, 0, "A selection cannot upload to a different sample");
+        assert.match($("workspace-upload-error").textContent, /Choose data files first/);
+      };
+      $("experiment-view").click();
+      change("workspace-sample", "A");
+      pick("workspace-upload-files", "A_HRTEM.tif", "notes.dat");
+      assert.equal($("workspace-upload-files").files.length, 0);
+      assert.equal($("workspace-upload-kind").value, "TEM");
+      assert.equal(selected(), "Selected files: 2 · Target sample: A");
+      change("workspace-sample", "A2");
+      await rejected("A-second");
+
+      change("workspace-upload-kind", "XPS");
+      pick("workspace-upload-files", "private_NMR.csv");
+      assert.equal($("workspace-upload-kind").value, "XPS", "A manual Workspace category wins");
+      change("experiment-search", "ZERO", "input");
+      await rejected("ZERO");
+      pick("workspace-upload-files", "zero_NMR.csv");
+      route("#/workspace/default/A?sample=A");
+      await rejected("A");
+      pick("workspace-upload-files", "A_TEM.tif");
+      $("active-view").click();
+      $("experiment-view").click();
+      await rejected("A");
+      pick("workspace-upload-files", "A_TEM.tif");
+      change("project-select", "other");
+      await rejected("OTHER");
+
+      route("#/workspace/default/A?sample=A");
+      $("workspace-open-record").click();
+      pick("upload-files", "A_NMR.csv");
+      assert.equal($("upload-kind").value, "NMR");
+      assert.equal($("upload-files").files.length, 0);
+      const oldInput = $("upload-files");
+      $("close-detail").click();
+      change("workspace-sample", "A2");
+      $("workspace-open-record").click();
+      pickUploadFiles(w, oldInput, new w.File(["old"], "A-only.xy"));
+      $("upload-button").click();
+      await flush();
+      assert.equal(writes.length, 0, "The previous Detail input cannot stage files in the new sample");
+      assert.match($("upload-error").textContent, /Choose data files first/);
+      change("upload-kind", "SEM");
+      const dropped = new w.Event("drop", {bubbles: true, cancelable: true});
+      Object.defineProperty(dropped, "dataTransfer", {value: {files: [new w.File(["image"], "sibling_TEM.tif")]}});
+      $("detail-content").querySelector(".upload-box").dispatchEvent(dropped);
+      assert.equal($("upload-kind").value, "SEM", "A manual Detail category wins on drop");
+
+      const original = w.fetch, rejectedOnce = new Set();
+      w.fetch = async (url, options) => {
+        const response = await original(url, options);
+        const file = options.body;
+        if (url.includes("/files?") && file.name.endsWith("-retry.csv") && !rejectedOnce.has(file)) {
+          rejectedOnce.add(file);
+          return {ok: false, status: 409, json: async () => ({error: "Try again"})};
+        }
+        return response;
+      };
+      for (const [input, button, error, label] of [
+        ["upload-files", "upload-button", "upload-error", "file-selection"],
+        ["workspace-upload-files", "workspace-upload-button", "workspace-upload-error", "workspace-file-selection"]
+      ]) {
+        const start = writes.length;
+        const good = `${input}-ok.csv`, failed = `${input}-retry.csv`;
+        pick(input, good, failed);
+        $(button).click();
+        await flush();
+        assert.match($(label).textContent, /Selected files: 1/);
+        assert.match($(error).textContent, /retry\.csv: Try again/);
+        $(button).click();
+        await flush();
+        assert.deepEqual(writes.slice(start).map(write => write.file.name), [good, failed, failed]);
+        assert(writes.slice(start).every(write => write.url.startsWith("/api/experiments/A2/files?")));
+        if (input === "upload-files") $("close-detail").click();
+      }
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // Dense spectrum decimation, interactive X-range drag zoom/reset, standalone SVG export,
+    // workspace keyboard nav, lazy-render cache preservation & dialog focus restoration.
+    const densePts = [];
+    for (let i = 0; i < 4000; i++) {
+      const x = Number((10 + i * (70 / 3999)).toFixed(4));
+      const y = i === 1714 ? 50000 : Number((100 + 20 * Math.sin(i / 40)).toFixed(2));
+      densePts.push([x, y]);
+    }
+    const spikeX = densePts[1714][0];
+    const blobs = [];
+    const env = await boot({
+      savedLanguage: "en", withStyles: true,
+      extraRows: [
+        sample("DENSE-1", {experiment_no: "DENSE-1", files: [{id: "dense", name: "dense_xrd.csv", kind: "XRD", size: 80000, sha256: "abcdef0123456789"}]}),
+        sample("DENSE-2", {experiment_no: "DENSE-2"})
+      ],
+      previewHandler: () => ({ok: true, json: async () => ({rows: [], truncated: false, points: densePts, labels: ["2theta", "intensity"]})})
+    });
+    try {
+      const {$, w} = env, area = $("workspace-preview");
+      const origCreateUrl = w.URL.createObjectURL;
+      w.URL.createObjectURL = blob => { blobs.push(blob); return origCreateUrl ? origCreateUrl(blob) : "blob:svg-test"; };
+
+      // 1) Lazy render cache preserved across workspace search/list clicks and overview/list tab switch
+      const overviewRow = $("dashboard-condition-rows").firstElementChild;
+      $("dashboard-records-tab").click();
+      const recordsRow = $("records").firstElementChild;
+      $("dashboard-overview-tab").click();
+      assert.equal($("dashboard-condition-rows").firstElementChild, overviewRow, "Overview tab toggle keeps cached overview DOM");
+      $("experiment-view").click();
+      $("experiment-list").querySelector('[data-workspace-key="experiment:default:dense-1"]').click();
+      await flush();
+      assert.equal($("dashboard-condition-rows").firstElementChild, overviewRow, "Workspace clicks do not invalidate overview DOM");
+      assert.equal($("records").firstElementChild, recordsRow, "Workspace clicks do not invalidate records DOM");
+
+      // 2) Dense polyline is decimated while raw metadata & hover readout stay exact
+      const svg = area.querySelector(".csv-plot");
+      const polyPts = svg.querySelector("polyline").getAttribute("points").trim().split(/\s+/);
+      assert.ok(polyPts.length < 3200, `Expected decimated SVG polyline < 3200 vertices, got ${polyPts.length}`);
+      assert.match(area.querySelector(".preview-meta-strip").textContent, /Points 4000/);
+      assert.equal(area.querySelector("[style]"), null, "Plot preview stays 100% CSP-clean");
+
+      // Hover at exact spike X reads full-precision raw value 50000
+      const [, , width, height] = svg.getAttribute("viewBox").split(" ").map(Number);
+      const baseline = svg.querySelector(".plot-baseline"), l = Number(baseline.getAttribute("x1")), r = Number(baseline.getAttribute("x2"));
+      svg.getBoundingClientRect = () => ({width, height, left: 0, top: 0});
+      area.querySelector(".preview-panel").getBoundingClientRect = svg.getBoundingClientRect;
+      svg.dispatchEvent(new w.MouseEvent("pointermove", {bubbles: true, clientX: l + (spikeX - 10) / 70 * (r - l)}));
+      assert.match(area.querySelector(".plot-tooltip").textContent, /50000/, "Hover inspects untouched raw spike point");
+
+      // 3) Interactive X-range drag zoom, zoomed keyboard stepping, Reset zoom button & double-click reset
+      const startX = l + (30 - 10) / 70 * (r - l);
+      const endX = l + (50 - 10) / 70 * (r - l);
+      svg.dispatchEvent(new w.MouseEvent("pointerdown", {bubbles: true, button: 0, clientX: startX}));
+      svg.dispatchEvent(new w.MouseEvent("pointermove", {bubbles: true, clientX: endX}));
+      assert.equal(svg.querySelector(".plot-brush").hasAttribute("hidden"), false, "Brush rect displays during drag");
+      assert.equal(area.querySelector("[style]"), null, "Brush rect uses SVG attributes with 0 inline styles");
+      svg.dispatchEvent(new w.MouseEvent("pointerup", {bubbles: true, clientX: endX}));
+      await flush();
+      assert.ok(area.querySelector("[data-plot-reset-zoom]"), "Reset zoom button appears when zoomed");
+      assert.match(area.querySelector(".preview-zoom-pill").textContent, /Zoomed 30–50/);
+      // Keyboard ArrowRight steps inside zoomed range
+      const zoomedSvg = area.querySelector(".csv-plot");
+      zoomedSvg.dispatchEvent(new w.KeyboardEvent("keydown", {key: "ArrowRight", bubbles: true, cancelable: true}));
+      const steppedMatch = /2θ \(°\)\s+([0-9.]+)/.exec(area.querySelector(".plot-tooltip strong").textContent);
+      const steppedX = steppedMatch ? Number(steppedMatch[1]) : NaN;
+      assert.ok(steppedX >= 30 && steppedX <= 50, `Expected stepped X in [30, 50], got ${steppedX}`);
+
+      // Reset via button
+      area.querySelector("[data-plot-reset-zoom]").click();
+      await flush();
+      assert.equal(area.querySelector("[data-plot-reset-zoom]"), null, "Reset zoom button clears zoom");
+      assert.equal(area.querySelector(".preview-zoom-pill"), null);
+
+      // Drag again and reset via double-click
+      const svg2 = area.querySelector(".csv-plot");
+      svg2.getBoundingClientRect = () => ({width, height, left: 0, top: 0});
+      svg2.dispatchEvent(new w.MouseEvent("pointerdown", {bubbles: true, button: 0, clientX: startX}));
+      svg2.dispatchEvent(new w.MouseEvent("pointermove", {bubbles: true, clientX: endX}));
+      svg2.dispatchEvent(new w.MouseEvent("pointerup", {bubbles: true, clientX: endX}));
+      await flush();
+      assert.ok(area.querySelector("[data-plot-reset-zoom]"));
+      area.querySelector(".csv-plot").dispatchEvent(new w.MouseEvent("dblclick", {bubbles: true}));
+      await flush();
+      assert.equal(area.querySelector("[data-plot-reset-zoom]"), null, "Double-click clears zoom");
+
+      // 4) 1-click standalone SVG export
+      area.querySelector("[data-plot-export-svg]").click();
+      assert.equal(blobs.length, 1);
+      assert.match(blobs[0].type, /image\/svg\+xml/);
+      const exportedText = await new Promise((resolve, reject) => {
+        const reader = new w.FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(blobs[0]);
+      });
+      assert.match(exportedText, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+      assert.match(exportedText, /fill="#ffffff"/);
+      assert.match(exportedText, /DENSE-1 · dense_xrd\.csv/);
+      assert.match($("toast").textContent, /Exported SVG plot/);
+
+      // 5) Keyboard ArrowDown/ArrowUp/End/Home navigation in Workspace #experiment-list
+      const listItems = [...$("experiment-list").querySelectorAll("[data-workspace-key]")];
+      assert.ok(listItems.length >= 2);
+      listItems[0].focus();
+      listItems[0].dispatchEvent(new w.KeyboardEvent("keydown", {key: "ArrowDown", bubbles: true, cancelable: true}));
+      assert.equal(w.document.activeElement, listItems[1]);
+      listItems[1].dispatchEvent(new w.KeyboardEvent("keydown", {key: "End", bubbles: true, cancelable: true}));
+      assert.equal(w.document.activeElement, listItems.at(-1));
+      listItems.at(-1).dispatchEvent(new w.KeyboardEvent("keydown", {key: "Home", bubbles: true, cancelable: true}));
+      assert.equal(w.document.activeElement, listItems[0]);
+
+      // 6) Dialog focus restoration on close
+      const newBtn = $("new-record");
+      newBtn.focus();
+      newBtn.click();
+      assert.equal($("editor").open, true);
+      $("cancel-editor").click();
+      $("editor").dispatchEvent(new w.Event("close"));
+      await flush();
+      assert.equal(w.document.activeElement, newBtn, "Closing dialog restores focus to trigger button");
+
+      // 7) Zero inline style attributes across entire DOM
+      assert.equal(w.document.querySelector("[style]"), null, "No inline style attributes anywhere in DOM");
+    } finally { env.dom.window.close(); }
+  }
+  console.log("UI DOM checks passed: sample-owned uploads and retries, lazy views, spectrum readouts, desktop bridge and catalog workflows.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -292,11 +292,199 @@ function prepareSeries(series, {stack = false, normalize = false} = {}) {
   let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
   lines.forEach((line, index) => {
     line.offset = stack ? index * gap - line.low : 0;
-    for (const [x] of line.points) { if (x < xmin) xmin = x; if (x > xmax) xmax = x; }
+    let minX = Infinity, maxX = -Infinity, previous = line.points[0]?.[0];
+    let asc = true, desc = true;
+    for (const [x] of line.points) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      asc &&= x >= previous; desc &&= x <= previous;
+      previous = x;
+    }
+    line.minX = minX;
+    line.maxX = maxX;
+    line.order = asc ? "asc" : desc ? "desc" : "nonmono";
+    xmin = Math.min(xmin, minX);
+    xmax = Math.max(xmax, maxX);
     ymin = Math.min(ymin, line.low + line.offset);
     ymax = Math.max(ymax, line.high + line.offset);
   });
   return {lines, xmin, xmax, ymin, ymax};
+}
+
+function nearestIndex(points, x, order) {
+  if (!points.length) return -1;
+  if (order === "asc" || order === "desc") {
+    let low = 0, high = points.length - 1;
+    while (high - low > 1) {
+      const mid = (low + high) >> 1;
+      if (order === "asc" ? points[mid][0] < x : points[mid][0] > x) low = mid;
+      else high = mid;
+    }
+    return Math.abs(points[low][0] - x) <= Math.abs(points[high][0] - x) ? low : high;
+  }
+  let best = 0, distance = Infinity;
+  points.forEach(([value], index) => {
+    const delta = Math.abs(value - x);
+    if (delta < distance) { distance = delta; best = index; }
+  });
+  return best;
+}
+
+const escapeXml = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[char]));
+const plotFormatNumber = value => Number(value.toPrecision(6)).toString();
+const EXPORT_SERIES_COLORS = ["#246ac3", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"];
+
+// Peak-preserving min/max pixel-bucket decimation for dense SVG polylines.
+// Keeps [first, min, max, last] in original index order per X bucket and preserves X turnarounds on cyclic scans.
+function decimatePolylinePoints(points, maxBuckets = 900, range = null) {
+  if (!Array.isArray(points) || !points.length) return [];
+  const n = points.length;
+  let slice = points;
+  let xmin = Infinity, xmax = -Infinity;
+  if (range && Number.isFinite(range.min) && Number.isFinite(range.max) && range.max > range.min) {
+    xmin = range.min;
+    xmax = range.max;
+    const kept = [];
+    let lastKept = -1, prevInside = false;
+    for (let i = 0; i < n; i++) {
+      const x = points[i][0];
+      const inside = x >= xmin && x <= xmax;
+      const crossesPrev = i > 0 && ((points[i - 1][0] < xmin && x > xmax) || (points[i - 1][0] > xmax && x < xmin));
+      if (inside || crossesPrev) {
+        if (i > 0 && lastKept !== i - 1) kept.push(points[i - 1]);
+        kept.push(points[i]);
+        lastKept = i;
+      } else if (prevInside) {
+        kept.push(points[i]);
+        lastKept = i;
+      }
+      prevInside = inside;
+    }
+    slice = kept;
+  }
+  const m = slice.length;
+  if (!m) return [];
+  const buckets = Math.max(32, Math.floor(maxBuckets) || 900);
+  if (m <= buckets * 2) return slice;
+  if (!Number.isFinite(xmin) || !Number.isFinite(xmax) || !(xmax > xmin)) {
+    xmin = Infinity; xmax = -Infinity;
+    for (let i = 0; i < m; i++) {
+      const x = slice[i][0];
+      if (x < xmin) xmin = x;
+      if (x > xmax) xmax = x;
+    }
+  }
+  const span = xmax - xmin;
+  const bucketOf = i => span > 0
+    ? Math.min(buckets - 1, Math.max(0, Math.floor((slice[i][0] - xmin) / span * buckets)))
+    : Math.min(buckets - 1, Math.floor(i / m * buckets));
+  const out = [];
+  let curBucket = bucketOf(0), curDir = 0;
+  let firstIdx = 0, lastIdx = 0, minIdx = 0, maxIdx = 0;
+  let minY = slice[0][1], maxY = slice[0][1];
+  const flush = () => {
+    const picks = [firstIdx];
+    if (minIdx !== firstIdx) picks.push(minIdx);
+    if (maxIdx !== firstIdx && maxIdx !== minIdx) picks.push(maxIdx);
+    if (lastIdx !== firstIdx && lastIdx !== minIdx && lastIdx !== maxIdx) picks.push(lastIdx);
+    picks.sort((a, b) => a - b);
+    for (const idx of picks) out.push(slice[idx]);
+  };
+  for (let i = 1; i < m; i++) {
+    const b = bucketOf(i);
+    const dx = slice[i][0] - slice[i - 1][0];
+    const dir = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+    const turnaround = dir !== 0 && curDir !== 0 && dir !== curDir;
+    if (b !== curBucket || turnaround) {
+      flush();
+      curBucket = b;
+      curDir = dir;
+      firstIdx = lastIdx = minIdx = maxIdx = i;
+      minY = maxY = slice[i][1];
+    } else {
+      if (dir !== 0) curDir = dir;
+      const y = slice[i][1];
+      if (y < minY) { minY = y; minIdx = i; }
+      if (y > maxY) { maxY = y; maxIdx = i; }
+      lastIdx = i;
+    }
+  }
+  flush();
+  return out;
+}
+
+function sanitizeExportFilename(name) {
+  return String(name || "spectrum")
+    .replace(/[\\/:*?"<>|\u0000-\u001f\s]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 120) || "spectrum";
+}
+
+// Build a clean, self-styled standalone publication SVG from the active plot state.
+function buildStandalonePlotSvg(state, {title = "", subtitle = ""} = {}) {
+  if (!state?.prepared?.lines?.length) return "";
+  const {L, R, T, B, VW, VH, sx, sy, xTicks = [], yTicks = [], xLabel = "", yTitle = "", multiple = false, stack = false} = state;
+  const headerH = title ? (subtitle ? 36 : 22) : 0;
+  const showLegend = multiple && !stack;
+  const legendCols = Math.max(1, Math.min(3, Math.floor((R - L) / 210)));
+  const legendRows = showLegend ? Math.ceil(state.prepared.lines.length / legendCols) : 0;
+  const legendH = showLegend ? legendRows * 18 + 14 : 0;
+  const totalH = VH + headerH + legendH;
+  const yShift = headerH;
+  const colorOf = line => multiple ? EXPORT_SERIES_COLORS[(line.slot || 0) % EXPORT_SERIES_COLORS.length] : EXPORT_SERIES_COLORS[0];
+  const linesData = state.renderedLines || state.prepared.lines.map(line => ({line, points: line.points}));
+  const headerSvg = title
+    ? `<text x="${L}" y="18" font-size="13" font-weight="600" fill="#14171d">${escapeXml(title)}</text>`
+      + (subtitle ? `<text x="${L}" y="32" font-size="10.5" fill="#5e6673">${escapeXml(subtitle)}</text>` : "")
+    : "";
+  const gridSvg = yTicks.map(value => {
+    const y = (sy(value) + yShift).toFixed(1);
+    return `<line x1="${L}" x2="${R}" y1="${y}" y2="${y}" stroke="#e2e6ed" stroke-dasharray="3 4"/><text x="${L - 8}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#5e6673">${plotFormatNumber(value)}</text>`;
+  }).join("") + xTicks.map(value => {
+    const x = sx(value).toFixed(1);
+    return `<line x1="${x}" x2="${x}" y1="${(B + yShift).toFixed(1)}" y2="${(B + yShift + 4).toFixed(1)}" stroke="#9ca3af"/><text x="${x}" y="${(B + yShift + 19).toFixed(1)}" text-anchor="middle" font-size="11" fill="#5e6673">${plotFormatNumber(value)}</text>`;
+  }).join("");
+  const curvesSvg = linesData.map(({line, points}) => {
+    if (!points.length) return "";
+    const pts = points.map(([x, y]) => `${sx(x).toFixed(1)},${(sy(y + line.offset) + yShift).toFixed(1)}`).join(" ");
+    return `<polyline fill="none" stroke="${colorOf(line)}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
+  }).join("");
+  const stackLabels = stack && multiple
+    ? state.prepared.lines.map(line => `<text x="${R - 4}" y="${(sy(line.low + line.offset) + yShift - 6).toFixed(1)}" text-anchor="end" font-size="11" fill="#14171d" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">${escapeXml(line.label)}</text>`).join("")
+    : "";
+  const legendSvg = showLegend
+    ? `<g class="export-legend">${state.prepared.lines.map((line, index) => {
+        const col = index % legendCols, row = Math.floor(index / legendCols);
+        const colW = (R - L) / legendCols;
+        const lx = L + col * colW, ly = VH + yShift + 12 + row * 18;
+        return `<line x1="${lx.toFixed(1)}" x2="${(lx + 16).toFixed(1)}" y1="${ly.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="${colorOf(line)}" stroke-width="2.2" stroke-linecap="round"/><text x="${(lx + 22).toFixed(1)}" y="${(ly + 4).toFixed(1)}" font-size="11" fill="#14171d">${escapeXml(line.label)}</text>`;
+      }).join("")}</g>`
+    : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${VW}" height="${totalH}" viewBox="0 0 ${VW} ${totalH}">`
+    + `<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}</style>`
+    + `<defs><clipPath id="export-plot-clip"><rect x="${L}" y="${T + yShift}" width="${R - L}" height="${B - T}"/></clipPath></defs>`
+    + `<rect x="0" y="0" width="${VW}" height="${totalH}" fill="#ffffff"/>`
+    + headerSvg
+    + `<g class="plot-axis">${gridSvg}<line x1="${L}" x2="${R}" y1="${B + yShift}" y2="${B + yShift}" stroke="#6b7280" stroke-width="1"/><line x1="${L}" x2="${L}" y1="${T + yShift}" y2="${B + yShift}" stroke="#d1d5db" stroke-width="1"/>`
+    + `<text x="${L}" y="${yShift + 16}" font-size="11.5" font-weight="600" fill="#14171d">${escapeXml(yTitle)}</text>`
+    + `<text x="${((L + R) / 2).toFixed(1)}" y="${yShift + 308}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#14171d">${escapeXml(xLabel)}</text></g>`
+    + `<g clip-path="url(#export-plot-clip)">${curvesSvg}</g>${stackLabels}${legendSvg}</svg>`;
+}
+
+function inferCategoryFromFilename(filename, availableKinds) {
+  const tokens = " " + filename.toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ";
+  const tokenFor = kind => kind.toLowerCase().replace(/-/g, " ");
+  const available = availableKinds.filter(kind => /^[A-Za-z][A-Za-z0-9-]*$/.test(kind));
+  const names = new Set(available.map(tokenFor));
+  const aliases = {tem: ["hrtem"], "uv vis": ["uv", "uvvis"], uvvis: ["uv", "uv vis"], uv: ["uvvis", "uv vis"], ftir: ["ir"], ir: ["ftir"]};
+  const matches = available.filter(kind => {
+    const name = tokenFor(kind);
+    const text = name === "uv" ? tokens.replace(/\buv vis\b/g, "") : tokens;
+    const alternatives = Object.hasOwn(aliases, name) ? aliases[name] : [];
+    return text.includes(" " + name + " ") ||
+      alternatives.some(alias => !names.has(alias) && tokens.includes(" " + alias + " "));
+  });
+  return matches.length === 1 ? matches[0] : "";
 }
 
 function isDatasetRecord(record) {
@@ -444,7 +632,7 @@ function comparisonRows(records, language = "zh") {
 }
 
 // Standalone baseline/scientific TIFF decoder for TEM/SEM micrographs (8/16/32-bit grayscale, RGB, palette; uncompressed, PackBits, LZW).
-const ALLOWED_TIFF_TAGS = new Set([256, 257, 258, 259, 262, 273, 277, 278, 279, 284, 317, 320, 322, 323, 324, 325, 339]);
+const ALLOWED_TIFF_TAGS = new Set([256, 257, 258, 259, 262, 273, 274, 277, 278, 279, 284, 317, 320, 322, 323, 324, 325, 339]);
 
 function unpackPackBits(src, expected) {
   const out = new Uint8Array(expected);
@@ -453,8 +641,9 @@ function unpackPackBits(src, expected) {
     const n = (src[i++] << 24) >> 24;
     if (n >= 0) {
       const count = n + 1;
-      const copyLen = Math.min(count, src.length - i, expected - o);
-      if (copyLen > 0) out.set(src.subarray(i, i + copyLen), o);
+      if (src.length - i < count) throw new Error("Truncated TIFF PackBits stream");
+      const copyLen = Math.min(count, expected - o);
+      out.set(src.subarray(i, i + copyLen), o);
       i += count;
       o += copyLen;
     } else if (n !== -128) {
@@ -465,6 +654,7 @@ function unpackPackBits(src, expected) {
       o += fillLen;
     }
   }
+  if (o !== expected) throw new Error("Truncated TIFF PackBits stream");
   return out;
 }
 
@@ -513,7 +703,7 @@ function tryUnpackTiffLzw(src, expected, earlyChange) {
     }
     prev = entry;
   }
-  return outPos > 0 ? out : null;
+  return outPos === expected ? out : null;
 }
 
 function decodeTiff(buffer) {
@@ -560,6 +750,8 @@ function decodeTiff(buffer) {
   const scalar = (tag, fallback) => tags.get(tag)?.[0] ?? fallback;
   const width = scalar(256, 0), height = scalar(257, 0);
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height > 64000000) throw new Error("Unsupported TIFF dimensions");
+  const orientation = scalar(274, 1);
+  if (!Number.isInteger(orientation) || orientation < 1 || orientation > 8) throw new Error("Unsupported TIFF orientation");
   const samplesPerPixel = scalar(277, 1);
   if (!Number.isInteger(samplesPerPixel) || samplesPerPixel < 1 || samplesPerPixel > 4) throw new Error("Unsupported TIFF samplesPerPixel");
   const bitsTag = tags.get(258);
@@ -575,10 +767,9 @@ function decodeTiff(buffer) {
   if (![1, 2, 3].includes(sampleFormat) || (sampleFormat === 3 && bits !== 32) || (sampleFormat === 3 && photometric === 2)) throw new Error("Unsupported TIFF sample format");
   const decompress = (chunk, expected) => {
     if (compression === 1) {
-      if (chunk.byteLength >= expected) return predictor !== 1 ? chunk.slice(0, expected) : chunk.subarray(0, expected);
-      const b = new Uint8Array(expected);
-      b.set(chunk);
-      return b;
+      if (chunk.byteLength < expected) throw new Error("Truncated TIFF uncompressed data");
+      const data = chunk.subarray(0, expected);
+      return predictor === 1 ? data : Uint8Array.from(data);
     }
     if (compression === 32773) return unpackPackBits(chunk, expected);
     if (compression === 5) {
@@ -620,6 +811,7 @@ function decodeTiff(buffer) {
     if (tileRowBytes * th > 64 * 1024 * 1024) throw new Error("Invalid TIFF tile dimensions");
     if (tileCounts.length < tileOffsets.length) throw new Error("Invalid TIFF tile byte counts");
     const tilesAcross = Math.ceil(width / tw);
+    if (tileOffsets.length < tilesAcross * Math.ceil(height / th)) throw new Error("Incomplete TIFF tiles");
     for (let idx = 0; idx < tileOffsets.length; idx++) {
       const off = tileOffsets[idx], len = tileCounts[idx];
       if (!Number.isFinite(off) || !Number.isFinite(len) || off < 0 || len < 0 || off + len > bytes.byteLength) throw new Error("Truncated TIFF tile");
@@ -637,7 +829,8 @@ function decodeTiff(buffer) {
     if (!offsets.length) throw new Error("Missing TIFF strip offsets");
     const rowsPerStrip = Math.min(height, scalar(278, height));
     if (!Number.isInteger(rowsPerStrip) || rowsPerStrip < 1) throw new Error("Invalid TIFF rowsPerStrip");
-    for (let s = 0, y = 0; s < offsets.length && y < height; s++, y += rowsPerStrip) {
+    let y = 0;
+    for (let s = 0; s < offsets.length && y < height; s++) {
       const rowsHere = Math.min(rowsPerStrip, height - y);
       const expected = rowBytesFull * rowsHere;
       const off = offsets[s], len = counts[s] ?? (bytes.byteLength - off);
@@ -645,9 +838,20 @@ function decodeTiff(buffer) {
       const block = decompress(bytes.subarray(off, off + len), expected);
       undoPredictor(block, width, rowsHere);
       rawPixels.set(block.subarray(0, expected), y * rowBytesFull);
+      y += rowsHere;
     }
+    if (y < height) throw new Error("Incomplete TIFF strips");
   }
   const rgba = new Uint8ClampedArray(width * height * 4);
+  // Write directly into the oriented image so large micrographs need only one RGBA buffer.
+  const transpose = orientation >= 5;
+  const outputWidth = transpose ? height : width, outputHeight = transpose ? width : height;
+  const flipX = [2, 3, 6, 7].includes(orientation), flipY = [3, 4, 7, 8].includes(orientation);
+  const xStep = flipX ? -1 : 1, yStep = flipY ? -outputWidth : outputWidth;
+  const origin = (flipX ? outputWidth - 1 : 0) + (flipY ? (outputHeight - 1) * outputWidth : 0);
+  const columnStep = transpose ? yStep : xStep, rowStep = transpose ? xStep : yStep;
+  const pixelOffset = (x, y) => (origin + x * columnStep + y * rowStep) * 4;
+  const image = {width: outputWidth, height: outputHeight, rgba};
   const pView = new DataView(rawPixels.buffer, rawPixels.byteOffset, rawPixels.byteLength);
   const readSample = (rowStart, sampleIndex) => {
     if (bits === 1) return (rawPixels[rowStart + (sampleIndex >> 3)] >> (7 - (sampleIndex & 7))) & 1;
@@ -674,18 +878,18 @@ function decodeTiff(buffer) {
         const v = Number.isFinite(raw) ? raw : min;
         let lum = Math.round(((v - min) / span) * 255);
         if (photometric === 0) lum = 255 - lum;
-        const o = (y * width + x) * 4;
+        const o = pixelOffset(x, y);
         rgba[o] = rgba[o + 1] = rgba[o + 2] = lum; rgba[o + 3] = 255;
       }
     }
-    return {width, height, rgba};
+    return image;
   }
   const scale = bits === 1 ? 255 : bits === 16 ? 1 / 257 : bits === 32 ? 1 / 16843009 : 1;
   const palLen = colorMap ? Math.floor(colorMap.length / 3) : 0;
   for (let y = 0; y < height; y++) {
     const rs = y * rowBytesFull;
     for (let x = 0; x < width; x++) {
-      const si = x * samplesPerPixel, o = (y * width + x) * 4;
+      const si = x * samplesPerPixel, o = pixelOffset(x, y);
       if (photometric === 3 && colorMap && palLen) {
         const idx = Math.min(palLen - 1, Math.max(0, Math.floor(readSample(rs, si)) || 0));
         rgba[o] = colorMap[idx] >> 8; rgba[o + 1] = colorMap[idx + palLen] >> 8; rgba[o + 2] = colorMap[idx + palLen * 2] >> 8; rgba[o + 3] = 255;
@@ -702,14 +906,18 @@ function decodeTiff(buffer) {
       }
     }
   }
-  return {width, height, rgba};
+  return image;
 }
 
-if (typeof module !== "undefined") module.exports = {resultSummary, resultConfirmation, materialSummary, recordMatchesPayload, filterRecords, groupRecords, comparisonRows, niceTicks, prepareSeries, snipBackground, processSeries, canonicalPrecursor, canonicalExperimentNo, configureCatalog, configureProjects, builtinEnabled, builtinLabel, builtinCaption, keyFieldsOf, keyFieldValue, keyFieldId, compareExperimentNo, compareConditionValues, missingConditions, decodeTiff, invalidateSearchCache};
+if (typeof module !== "undefined") module.exports = {resultSummary, resultConfirmation, materialSummary, recordMatchesPayload, filterRecords, groupRecords, comparisonRows, niceTicks, prepareSeries, nearestIndex, decimatePolylinePoints, sanitizeExportFilename, buildStandalonePlotSvg, snipBackground, processSeries, inferCategoryFromFilename, canonicalPrecursor, canonicalExperimentNo, configureCatalog, configureProjects, builtinEnabled, builtinLabel, builtinCaption, keyFieldsOf, keyFieldValue, keyFieldId, compareExperimentNo, compareConditionValues, missingConditions, decodeTiff, invalidateSearchCache};
 if (typeof document !== "undefined") initialize();
 
 function initialize() {
   const $ = id => document.getElementById(id);
+  // Dynamic dimensions live in the linked stylesheet to respect the inline-style CSP.
+  const cssRules = [...($("catalog-style")?.sheet?.cssRules || [])];
+  const [layoutStyle, tooltipStyle, imageStageStyle] = [".workspace-layout", ".plot-tooltip", ".image-preview-stage"]
+    .map(selector => cssRules.find(rule => rule.selectorText === selector)?.style);
   let language = "zh";
   try { language = localStorage.getItem("catalog-language") === "en" ? "en" : "zh"; } catch {}
   const t = (key, values = {}) => I18n.translate(key, language, values);
@@ -742,15 +950,42 @@ function initialize() {
   const TEXT_SPECTRUM_RE = /\.(csv|tsv|txt|xy|asc)$/i;
   const PREVIEWABLE_RE = /\.(csv|tsv|txt|xy|asc|png|jpe?g|gif|webp|tiff?|pdf)$/i;
   let workspaceCsvFiles = [], overlaySlots = new Map(), overlayScope = "", overlayLayout = "stack", activePlot = null;
+  let plotZoomRange = null, plotZoomFile = "", plotBrush = null, plotClipSeq = 0;
   const previewAxes = new Map(), shareRowsMap = new Map();
-  let detailQueuedFiles = [], workspaceQueuedFiles = [], workspaceUploadKindTouched = false, imageZoom = 0;
+  const dialogReturnFocus = new WeakMap();
+  function showModalDialog(dialog) {
+    if (!dialog || dialog.open) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog.contains(active) && !active.closest?.("dialog")) {
+      dialogReturnFocus.set(dialog, active);
+    }
+    dialog.showModal();
+  }
+  for (const dialog of document.querySelectorAll("dialog")) {
+    dialog.addEventListener("close", () => {
+      const target = dialogReturnFocus.get(dialog);
+      dialogReturnFocus.delete(dialog);
+      if (!target) return;
+      queueMicrotask(() => {
+        if (document.querySelector("dialog[open]")) return;
+        if (document.activeElement && document.activeElement !== document.body && !dialog.contains(document.activeElement)) return;
+        if (target.isConnected && !target.disabled && !target.closest("[hidden]")) {
+          try { target.focus({preventScroll: true}); } catch {}
+        }
+      });
+    });
+  }
+  let detailQueuedFiles = [], workspaceQueuedFiles = [];
+  let detailQueueOwner = "", workspaceQueueOwner = "", workspaceUploadScope = "";
+  let detailUploadKindTouched = false, workspaceUploadKindTouched = false, imageZoom = 0;
   let hasSavedProject = false, lastExperimentsEtag = "", desktopInfo = null, exportingCsv = false, sharingZip = false;
   let moreFiltersOpen = false, precursorExpanded = false, solventExpanded = false, managingSolvents = false;
   const CHOICE_COLLAPSE_LIMIT = 10;
   // null = automatic: background subtraction + normalization on for XRD, off for other data.
   const plotPrefs = {method: null, normalize: null, window: 4};
+  let plotWavelength = "";
   const processedCache = new Map();
-  let dashboardTab = "overview";
+  let dashboardTab = "overview", recordsDomDirty = true, dashboardDomDirty = true;
   let backupStatus = null, backupTimer = null, backupStarting = false;
   let trashCount = 0, trashItems = [], trashTotal = 0, trashBusy = false, trashSelected = new Set(), trashRenaming = "";
   let fileTarget = null, fileSaving = false, historyFileEvents = [], sessionExpired = false, categoryCounts = null, demoProjectId;
@@ -979,7 +1214,8 @@ function initialize() {
     btn.textContent = count > 0 ? t("更多筛选（{count}）", {count}) : t("更多筛选");
   }
 
-  function render({keepWorkspaceControls = false} = {}) {
+  function render({keepWorkspaceControls = false, tabOnly = false} = {}) {
+    if (!tabOnly) recordsDomDirty = dashboardDomDirty = true;
     applyFieldSettings();
     syncMoreFilters();
     const scoped = records.filter(record => !projectId || (record.project_id || "default") === projectId);
@@ -993,6 +1229,7 @@ function initialize() {
     $("archive-count").textContent = scoped.length - active.length;
     $("breadcrumb-project").textContent = projectId ? projectLabel(projectId) : t("全部项目");
     const kind = $("filter-kind").value;
+    const showDashboard = !loadError && !archived && !kind && dashboardTab === "overview";
     $("overview-view").hidden = workspaceView;
     $("experiment-workspace").hidden = !workspaceView;
     const pageTitle = workspaceView ? t("实验工作台") : archived ? t("已归档实验") : kind && kind !== "none" ? t("{kind} 数据", {kind: I18n.dataKind(kind, language)}) : t("实验管理");
@@ -1024,7 +1261,6 @@ function initialize() {
     const ids = new Set(visible.map(record => record.id));
     selected = new Set([...selected].filter(id => ids.has(id)));
     const groups = groupRecords(visible), datasets = groups.filter(group => group.dataset).length;
-    const totals = new Map(groupRecords(scoped.filter(record => Boolean(record.archived) === archived)).map(group => [group.key, group.records.length]));
     $("result-count").textContent = !loaded ? t(loadError ? "读取失败" : "正在读取实验记录…") : t("{count} 个实验 · {samples} 条样品 · {datasets} 个资料集", {count: groups.length - datasets, samples: visible.length - datasets, datasets});
     $("selection-count").textContent = selected.size ? t("已选择 {count} 条", {count: selected.size}) : "";
     $("clear-selection").hidden = selected.size === 0;
@@ -1037,6 +1273,24 @@ function initialize() {
         .filter(group => !group.dataset && group.records.some(record => selected.has(record.id)))
         .flatMap(group => group.records) : [];
     setShareLink("share-selected", shareRecords);
+    if (!workspaceView && !showDashboard && recordsDomDirty) {
+      renderRecords(groups, scoped);
+      recordsDomDirty = false;
+    }
+    $("empty-state").hidden = visible.length > 0 || !loaded;
+    const noRecords = !scoped.some(record => Boolean(record.archived) === archived);
+    $("empty-title").textContent = t(noRecords ? (archived ? "没有归档记录" : "还没有实验记录") : "没有符合条件的实验");
+    $("empty-message").textContent = t(noRecords ? (archived ? "已归档记录会保留条件和附件，随时可以恢复。" : "从一条实验开始，逐步补全条件和表征数据。") : "试试调整筛选条件；未记录的数值不会匹配数值范围。");
+    $("empty-new").hidden = archived || !noRecords;
+    $("sync-state").textContent = loaded ? "● " + t("数据已从本机读取") : t(loadError ? "本地服务连接失败" : "读取中");
+    renderDashboard(active, experiments, showDashboard);
+    if (workspaceView) renderWorkspace(active, keepWorkspaceControls);
+    else syncWorkspaceUploadTarget();
+    syncRoute();
+  }
+
+  function renderRecords(groups, scoped) {
+    const totals = new Map(groupRecords(scoped.filter(record => Boolean(record.archived) === archived)).map(group => [group.key, group.records.length]));
     $("records").innerHTML = groups.map(group => {
       if (group.dataset) return sampleRow(group.records[0], true);
       const open = expanded.has(group.key), files = group.records.flatMap(record => record.files);
@@ -1061,19 +1315,9 @@ function initialize() {
           <table class="sample-table"><thead><tr><th class="check-cell"><span class="sr-only">${t("选择实验")}</span></th><th>${t("样品 / 系列")}</th><th>${t("条件摘要")}</th><th>${t("数据附件")}</th><th>${t("记录状态")}</th><th><span class="sr-only">${t("打开详情")}</span></th></tr></thead><tbody>${group.records.map(record => sampleRow(record)).join("")}</tbody></table>
           </section></td></tr>` : "");
     }).join("");
-    $("empty-state").hidden = visible.length > 0 || !loaded;
-    const noRecords = scoped.filter(record => Boolean(record.archived) === archived).length === 0;
-    $("empty-title").textContent = t(noRecords ? (archived ? "没有归档记录" : "还没有实验记录") : "没有符合条件的实验");
-    $("empty-message").textContent = t(noRecords ? (archived ? "已归档记录会保留条件和附件，随时可以恢复。" : "从一条实验开始，逐步补全条件和表征数据。") : "试试调整筛选条件；未记录的数值不会匹配数值范围。");
-    $("empty-new").hidden = archived || !noRecords;
-    $("sync-state").textContent = loaded ? "● " + t("数据已从本机读取") : t(loadError ? "本地服务连接失败" : "读取中");
-    renderDashboard(active, experiments);
-    if (workspaceView) renderWorkspace(active, keepWorkspaceControls);
-    syncRoute();
   }
 
-  function renderDashboard(active, experiments) {
-    const show = !loadError && !archived && !$("filter-kind").value && dashboardTab === "overview";
+  function renderDashboard(active, experiments, show) {
     $("dashboard-panels").hidden = !show;
     $("dashboard-aside").hidden = !show;
     $("records-panel").hidden = show;
@@ -1082,7 +1326,8 @@ function initialize() {
       $(id).setAttribute("aria-pressed", String(pressed));
       $(id).classList.toggle("active", pressed);
     }
-    if (!show || workspaceView) return;
+    if (!show || workspaceView || !dashboardDomDirty) return;
+    dashboardDomDirty = false;
     const samples = experiments.flatMap(group => group.records), field = $("dashboard-condition-field").value;
     const conditions = new Map();
     for (const group of field ? experiments : []) for (const record of group.records) {
@@ -1132,6 +1377,20 @@ function initialize() {
     return (currentWorkspaceGroup()?.records || []).filter(record => !workspaceSample || record.id === workspaceSample);
   }
 
+  function currentSingleWorkspaceSample() {
+    if (!workspaceView) return null;
+    const chosen = workspaceRecords();
+    return chosen.length === 1 && !chosen[0].archived ? chosen[0] : null;
+  }
+
+  function syncWorkspaceUploadTarget() {
+    const activeSampleId = currentSingleWorkspaceSample()?.id || "";
+    const scope = workspaceView ? JSON.stringify([projectId, workspaceKey, workspaceSample, activeSampleId]) : "";
+    if (scope === workspaceUploadScope) return;
+    workspaceUploadScope = scope;
+    clearWorkspaceUploadQueue();
+  }
+
   function renderWorkspace(active, keepWorkspaceControls) {
     const query = $("experiment-search").value.trim().toLocaleLowerCase();
     workspaceGroups = groupRecords(active).filter(group => !group.dataset &&
@@ -1144,6 +1403,8 @@ function initialize() {
       workspaceSample = "";
       workspaceFile = "";
     }
+    if (!currentWorkspaceGroup()?.records.some(record => record.id === workspaceSample)) workspaceSample = "";
+    syncWorkspaceUploadTarget();
     $("workspace-count").textContent = t("{count} 个实验", {count: workspaceGroups.length});
     const scrollTop = $("experiment-list").scrollTop;
     // Compact one-line index: number + sample count; details move to the tooltip, notebook headers aid scanning.
@@ -1174,7 +1435,6 @@ function initialize() {
     $("workspace-empty-title").textContent = t(!loaded ? (loadError ? "读取失败" : "正在读取实验记录…") : "没有符合条件的实验");
     $("workspace-empty-message").textContent = loadError ? I18n.translateError(loadError, language) : t("选择其他项目、调整搜索或新建实验。资料集仍在实验管理中。");
     if (!group) { previewVersion++; return; }
-    if (!group.records.some(record => record.id === workspaceSample)) workspaceSample = "";
     $("workspace-experiment-title").textContent = group.number;
     setShareLink("share-workspace", group.records);
     const missing = missingConditions(group.records);
@@ -1223,9 +1483,10 @@ function initialize() {
     $("workspace-upload-hint").hidden = !singleActive;
     $("workspace-upload-multi-hint").hidden = singleActive || Boolean(chosen[0]?.archived);
     section.hidden = Boolean(chosen.length === 1 && chosen[0].archived);
-    if (singleActive && workspaceKind && kinds.includes(workspaceKind) && !workspaceUploadKindTouched) {
-      $("workspace-upload-kind").value = workspaceKind;
+    if (singleActive && !workspaceUploadKindTouched && !workspacePendingFiles().length) {
+      $("workspace-upload-kind").value = workspaceDefaultUploadKind();
     }
+    updateWorkspaceFileLabel();
   }
 
   function renderWorkspaceData(keepPlot = false) {
@@ -1294,70 +1555,194 @@ function initialize() {
 
   function axisName(label, axis) {
     const value = String(label || "").trim();
-    if (axis === "x" && /^(2[-_ ]?theta|two[-_ ]?theta|2θ)$/i.test(value)) return "2θ (°)";
+    if (axis === "x" && /^(?:2[-_ ]?theta|two[-_ ]?theta|2\s*θ)(?:\s*(?:°|\((?:°|deg(?:rees?)?)\)))?$/i.test(value)) return "2θ (°)";
     if (axis === "y" && /^(yobs|y_obs|intensity|counts?|int)$/i.test(value)) return t("强度 (a.u.)");
     return value || t(axis === "x" ? "第一列" : "第二列");
   }
 
-  function plotSvg(series, {stack = false, normalize = false, background = false, xLabel = "", yLabel = "", container = $("workspace-preview"), scatter = false} = {}) {
+  function hasBraggAngle(file, data) {
+    const label = String(data.labels?.[0] || "").trim();
+    if (axisName(label, "x") === "2θ (°)") return true;
+    if (file.kind !== "XRD" || /^q\b|\brad(?:ian)?s?\b|\bcm\s*\^?\s*[-−]\s*1\b/i.test(label)) return false;
+    return !label || /theta|2\s*θ|\bangle\b|deg|°/i.test(label);
+  }
+
+  const plotNumber = plotFormatNumber;
+
+  function plotSvg(series, {stack = false, normalize = false, background = false, xLabel = "", yLabel = "", bragg = false, container = $("workspace-preview"), scatter = false, xRange = null} = {}) {
     // Size the coordinate system to the real container so 11px text stays 11px on narrow screens.
     const VW = Math.max(320, Math.min(1100, Math.round((container.clientWidth || 806) - 26)));
     const prepared = prepareSeries(series, {stack});
-    const {xmin, xmax, ymin, ymax} = prepared;
+    const dataXmin = prepared.xmin, dataXmax = prepared.xmax;
+    let xmin = dataXmin, xmax = dataXmax, ymin = prepared.ymin, ymax = prepared.ymax, zoomed = false;
+    if (!scatter && xRange && Number.isFinite(xRange.min) && Number.isFinite(xRange.max) && xRange.max > xRange.min) {
+      const zMin = Math.max(dataXmin, xRange.min), zMax = Math.min(dataXmax, xRange.max);
+      if (zMax > zMin && (zMin > dataXmin || zMax < dataXmax)) {
+        xmin = zMin; xmax = zMax; zoomed = true;
+        if (!stack) {
+          let vMin = Infinity, vMax = -Infinity;
+          for (const line of prepared.lines) {
+            for (const [x, y] of line.points) {
+              if (x >= xmin && x <= xmax) {
+                const vy = y + line.offset;
+                if (vy < vMin) vMin = vy;
+                if (vy > vMax) vMax = vy;
+              }
+            }
+          }
+          if (Number.isFinite(vMin) && Number.isFinite(vMax)) { ymin = vMin; ymax = vMax; }
+        }
+      }
+    }
     const width = xmax - xmin || 1, height = ymax - ymin || 1;
     if (!Number.isFinite(width) || !Number.isFinite(height)) return {html: `<p>${t("数值范围过大，请下载查看。")}</p>`, state: null};
-    const L = 64, R = VW - 30, T = 26, B = 266;
+    const L = 64, R = VW - 30, T = 26, B = 266, VH = 316;
     const sx = value => L + (xmin === xmax ? 0.5 : (value - xmin) / width) * (R - L);
     const sy = value => B - (ymin === ymax ? 0.5 : (value - ymin) / height) * (B - T);
-    const format = value => Number(value.toPrecision(6)).toString();
     const yTicks = stack ? [] : niceTicks(ymin, ymax, 4);
-    const grid = yTicks.map(value => `<line x1="${L}" x2="${R}" y1="${sy(value).toFixed(1)}" y2="${sy(value).toFixed(1)}"/><text x="${L - 8}" y="${(sy(value) + 4).toFixed(1)}" text-anchor="end">${format(value)}</text>`).join("") +
-      niceTicks(xmin, xmax, Math.max(3, Math.round((R - L) / 70))).map(value => `<text x="${sx(value).toFixed(1)}" y="${B + 20}" text-anchor="middle">${format(value)}</text>`).join("");
-    const lines = scatter ? series.flatMap(line => line.points.map(([x, y]) => `<circle class="series-fill-0" cx="${sx(x).toFixed(1)}" cy="${sy(y).toFixed(1)}" r="5" aria-label="${escape(line.label)}"><title>${escape(line.label)} · ${format(x)}, ${format(y)}</title></circle>`)).join("") :
-      prepared.lines.map(line => `<polyline ${series.length > 1 ? `class="series-${line.slot}"` : ""} points="${line.points.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y + line.offset).toFixed(1)}`).join(" ")}"/>`).join("");
+    const xTicks = niceTicks(xmin, xmax, Math.max(3, Math.round((R - L) / 70)));
+    const grid = yTicks.map(value => `<line x1="${L}" x2="${R}" y1="${sy(value).toFixed(1)}" y2="${sy(value).toFixed(1)}"/><text x="${L - 8}" y="${(sy(value) + 4).toFixed(1)}" text-anchor="end">${plotNumber(value)}</text>`).join("") +
+      xTicks.map(value => `<text x="${sx(value).toFixed(1)}" y="${B + 20}" text-anchor="middle">${plotNumber(value)}</text>`).join("");
+    const maxBuckets = Math.max(120, Math.round(R - L));
+    const activeRange = zoomed ? {min: xmin, max: xmax} : null;
+    const renderedLines = scatter ? [] : prepared.lines.map(line => ({
+      line,
+      points: decimatePolylinePoints(line.points, maxBuckets, activeRange)
+    }));
+    const lines = scatter ? series.flatMap(line => line.points.map(([x, y]) => `<circle class="series-fill-0" cx="${sx(x).toFixed(1)}" cy="${sy(y).toFixed(1)}" r="5" aria-label="${escape(line.label)}"><title>${escape(line.label)} · ${plotNumber(x)}, ${plotNumber(y)}</title></circle>`)).join("") :
+      renderedLines.map(({line, points}) => `<polyline ${series.length > 1 ? `class="series-${line.slot}"` : ""} points="${points.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y + line.offset).toFixed(1)}`).join(" ")}"/>`).join("");
     const labels = stack && series.length > 1 ? prepared.lines.map(line => `<text class="series-label" x="${R - 4}" y="${(sy(line.low + line.offset) - 6).toFixed(1)}" text-anchor="end">${escape(line.label)}</text>`).join("") : "";
     const notes = [background && t("扣背底"), normalize && t("已归一化"), stack && t("堆叠偏移")].filter(Boolean);
     const yTitle = notes.length ? yLabel + (language === "en" ? ` (${notes.join(", ")})` : `（${notes.join("，")}）`) : yLabel;
-    const html = `<svg class="csv-plot" viewBox="0 0 ${VW} 316" style="max-width:${VW}px" role="img" aria-label="${escape(t("曲线预览"))}"><title>${escape(t("曲线预览"))}</title><g class="plot-axis">${grid}<line class="plot-baseline" x1="${L}" x2="${R}" y1="${B}" y2="${B}"/><text x="${L}" y="16">${escape(yTitle)}</text><text x="${(L + R) / 2}" y="310" text-anchor="middle">${escape(xLabel)}</text></g>${lines}${labels}<g class="plot-hover" hidden><line class="plot-cursor" y1="${T}" y2="${B}"/>${prepared.lines.map(line => `<circle class="plot-dot ${series.length > 1 ? `series-fill-${line.slot}` : ""}" r="4"/>`).join("")}</g></svg><div class="plot-tooltip" hidden></div>`;
-    return {html, state: {prepared, sx, sy, L, R, VW, xmin, width, xLabel, multiple: series.length > 1, processed: background || normalize}};
+    const multiple = series.length > 1, interactive = container === $("workspace-preview");
+    const clipId = `plot-clip-${++plotClipSeq}`;
+    const keyboard = interactive ? 'tabindex="0" aria-describedby="plot-shortcuts"' : "";
+    const brush = interactive && !scatter ? `<rect class="plot-brush" x="${L}" y="${T}" width="0" height="${B - T}" hidden/>` : "";
+    const hover = interactive ? `<g class="plot-hover" hidden><line class="plot-cursor" y1="${T}" y2="${B}"/>${prepared.lines.map(line => `<circle class="plot-dot ${multiple ? `series-fill-${line.slot}` : ""}" r="4"/>`).join("")}</g>` : "";
+    const html = `<svg class="csv-plot${interactive && !scatter ? " is-zoomable" : ""}" viewBox="0 0 ${VW} ${VH}" ${keyboard} role="img" aria-label="${escape(t("曲线预览"))}"><title>${escape(t("曲线预览"))}</title><defs><clipPath id="${clipId}"><rect x="${L}" y="${T}" width="${R - L}" height="${B - T}"/></clipPath></defs><g class="plot-axis">${grid}<line class="plot-baseline" x1="${L}" x2="${R}" y1="${B}" y2="${B}"/><text x="${L}" y="16">${escape(yTitle)}</text><text x="${(L + R) / 2}" y="310" text-anchor="middle">${escape(xLabel)}</text></g><g clip-path="url(#${clipId})">${lines}</g>${labels}${brush}${hover}</svg>` +
+      (interactive ? `<div class="plot-tooltip" hidden></div><span class="sr-only" id="plot-shortcuts">${escape(t("在图上横向拖动可放大区间，双击重置。使用左右方向键逐点查看，按住 Shift 每次移动 10 点，按 Esc 隐藏读数。"))}</span>` : "");
+    return {html, state: {prepared, renderedLines, sx, sy, L, R, T, B, VW, VH, xmin, xmax, ymin, ymax, dataXmin, dataXmax, zoomed, stack, xTicks, yTicks, xLabel, yTitle, bragg, multiple, processed: background || normalize, activePointIndex: -1, readout: null}};
   }
 
-  function nearestIndex(points, x) {
-    let best = 0, distance = Infinity;
-    const ascending = points.length > 1 && points[points.length - 1][0] >= points[0][0];
-    if (ascending) {
-      let low = 0, high = points.length - 1;
-      while (high - low > 1) { const mid = (low + high) >> 1; if (points[mid][0] < x) low = mid; else high = mid; }
-      return Math.abs(points[low][0] - x) <= Math.abs(points[high][0] - x) ? low : high;
-    }
-    points.forEach(([value], index) => { const d = Math.abs(value - x); if (d < distance) { distance = d; best = index; } });
-    return best;
+  function drawPlotHover(svg, x, pointIndex = null) {
+    const state = activePlot, panel = svg.parentElement;
+    const hover = svg.querySelector(".plot-hover"), dots = hover.querySelectorAll(".plot-dot");
+    const tip = panel.querySelector(".plot-tooltip");
+    const rows = state.prepared.lines.map((line, index) => {
+      const tol = (line.maxX - line.minX) * 0.005;
+      const outside = x < line.minX - tol || x > line.maxX + tol;
+      const dot = dots[index];
+      if (outside) { dot.toggleAttribute("hidden", true); return {line}; }
+      const at = index === 0 && pointIndex !== null ? pointIndex : nearestIndex(line.points, x, line.order);
+      const [px, py] = line.points[at];
+      const viewTol = (state.xmax - state.xmin) * 0.005;
+      const outOfView = state.zoomed && (px < state.xmin - viewTol || px > state.xmax + viewTol);
+      dot.toggleAttribute("hidden", outOfView);
+      if (index === 0) state.activePointIndex = at;
+      if (!outOfView) {
+        dot.setAttribute("cx", state.sx(px).toFixed(1));
+        dot.setAttribute("cy", Math.max(state.T, Math.min(state.B, state.sy(py + line.offset))).toFixed(1));
+      }
+      return {line, x: px, value: py, y: line.raw[at]?.[1] ?? py};
+    });
+    const first = rows[0];
+    const cursorX = first.x !== undefined && rows.every(row => row.x === undefined || row.x === first.x) ? first.x : x;
+    const cursor = hover.querySelector(".plot-cursor"), cx = Math.max(state.L, Math.min(state.R, state.sx(cursorX)));
+    cursor.setAttribute("x1", cx.toFixed(1)); cursor.setAttribute("x2", cx.toFixed(1));
+    hover.removeAttribute("hidden");
+    const spacing = px => state.bragg && plotWavelength && px > 0 && px < 180
+      ? ` · d = ${(Number(plotWavelength) / (2 * Math.sin(px * Math.PI / 360))).toFixed(4)} Å` : "";
+    tip.innerHTML = `<strong>${escape(state.xLabel)} ${plotNumber(cursorX)}${state.multiple ? "" : spacing(first.x)}</strong>` + rows.slice().reverse().map(({line, x, y, value}) => {
+      const name = state.multiple ? `<i class="series-swatch series-bg-${line.slot}"></i>${escape(line.label)}` : "";
+      if (x === undefined) return `<span>${name}<b>—</b><small>${escape(t("超出范围"))}</small></span>`;
+      const position = state.multiple ? `<small>x = ${plotNumber(x)}${spacing(x)}</small>` : "";
+      return `<span>${name}${position}<b>${plotNumber(state.processed ? value : y)}</b>${state.processed ? `<small>${t("原始")} ${plotNumber(y)}</small>` : ""}</span>`;
+    }).join("");
+    state.readout = {x, pointIndex};
+    tip.hidden = false;
+    const rect = svg.getBoundingClientRect(), panelRect = panel.getBoundingClientRect();
+    const left = rect.left - panelRect.left + cx * rect.width / state.VW;
+    const rawY = first.value === undefined ? state.T : Math.max(state.T, Math.min(state.B, state.sy(first.value + first.line.offset)));
+    const top = rect.top - panelRect.top + rawY * rect.height / state.VH;
+    const tipW = tip.offsetWidth || 0, tipH = tip.offsetHeight || 0;
+    const desiredLeft = left + 14 + tipW > panelRect.width - 4 && left - tipW - 14 >= 4
+      ? left - tipW - 14
+      : Math.max(4, Math.min(left + 14, panelRect.width - tipW - 4));
+    const desiredTop = top - tipH - 10 < 4 && top + 14 + tipH <= panelRect.height - 4
+      ? top + 14
+      : Math.max(4, top - tipH - 10);
+    tooltipStyle?.setProperty("left", `${desiredLeft}px`);
+    tooltipStyle?.setProperty("top", `${desiredTop}px`);
+  }
+
+  function hidePlotHover() {
+    if (activePlot) activePlot.readout = null;
+    $("workspace-preview").querySelector(".plot-hover")?.setAttribute("hidden", "");
+    const tip = $("workspace-preview").querySelector(".plot-tooltip");
+    if (tip) tip.hidden = true;
   }
 
   function showPlotHover(event) {
-    const svg = event.target.closest?.(".csv-plot");
-    const panel = svg?.closest(".preview-panel");
-    if (!svg || !activePlot || !panel) return;
-    const rect = svg.getBoundingClientRect(), state = activePlot;
+    const svg = event.target.closest?.(".csv-plot"), state = activePlot;
+    if (!svg || !state) return;
+    const rect = svg.getBoundingClientRect();
     const vx = (event.clientX - rect.left) / rect.width * state.VW;
-    const hover = svg.querySelector(".plot-hover"), tip = panel.querySelector(".plot-tooltip");
-    if (vx < state.L || vx > state.R || !rect.width) { hover.setAttribute("hidden", ""); tip.hidden = true; return; }
-    const x = state.xmin + (vx - state.L) / (state.R - state.L) * state.width;
+    if (!rect.width || vx < state.L || vx > state.R) return hidePlotHover();
+    drawPlotHover(svg, state.xmin + (vx - state.L) / (state.R - state.L) * (state.xmax - state.xmin));
+  }
+
+  function exportPlotSvg() {
+    if (!activePlot || !previewFile) return;
+    const group = currentWorkspaceGroup();
+    const title = activePlot.multiple
+      ? `${group?.number || previewFile.sample || ""} · ${t("叠加对比")}`
+      : `${previewFile.sample || group?.number || ""} · ${previewFile.name}`;
+    const subtitle = activePlot.zoomed
+      ? t("显示区间 {min}–{max}", {min: plotNumber(activePlot.xmin), max: plotNumber(activePlot.xmax)})
+      : "";
+    const svgText = buildStandalonePlotSvg(activePlot, {title, subtitle});
+    if (!svgText) return;
+    const stem = activePlot.multiple
+      ? sanitizeExportFilename(`${group?.number || previewFile.sample || "spectrum"}_overlay`)
+      : sanitizeExportFilename(`${previewFile.sample ? previewFile.sample + "_" : ""}${previewFile.name.replace(/\.[^.]+$/, "")}`);
+    const url = URL.createObjectURL(new Blob([svgText], {type: "image/svg+xml;charset=utf-8"}));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${stem}.svg`;
+    anchor.hidden = true;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    const timer = setTimeout(() => URL.revokeObjectURL(url), 60000);
+    timer?.unref?.();
+    toast(t("已导出 SVG 谱图。"));
+  }
+
+  function wavelengthControl(bragg) {
+    if (!bragg) return "";
+    const choices = [["", t("不换算 d")], ["1.54056", "Cu Kα (1.5406 Å)"], ["1.78897", "Co Kα (1.7890 Å)"],
+      ["0.71073", "Mo Kα (0.7107 Å)"], ["1.54184", "Cu Kα avg (1.5418 Å)"], ["0.55941", "Ag Kα (0.5594 Å)"]];
+    return `<label class="preview-wavelength"><span>${escape(t("波长"))}</span><select id="plot-wavelength">${choices.map(([value, label]) => `<option value="${value}" ${value === plotWavelength ? "selected" : ""}>${escape(label)}</option>`).join("")}</select></label>`;
+  }
+
+  function previewMetadata(state, options) {
+    if (!state) return "";
+    const zoomPill = state.zoomed ? `<span class="preview-zoom-pill">${escape(t("显示区间 {min}–{max}", {min: plotNumber(state.xmin), max: plotNumber(state.xmax)}))}</span>` : "";
     const rows = state.prepared.lines.map((line, index) => {
-      const at = nearestIndex(line.points, x), [px, py] = line.points[at];
-      const dot = hover.querySelectorAll(".plot-dot")[index];
-      dot.setAttribute("cx", state.sx(px).toFixed(1)); dot.setAttribute("cy", state.sy(py + line.offset).toFixed(1));
-      return {line, x: px, value: py, y: line.raw[at]?.[1] ?? py};
-    });
-    const cursor = hover.querySelector(".plot-cursor"), cx = state.sx(rows[0].x).toFixed(1);
-    cursor.setAttribute("x1", cx); cursor.setAttribute("x2", cx);
-    hover.removeAttribute("hidden");
-    const number = value => Number(value.toPrecision(5)).toString();
-    tip.innerHTML = `<strong>${escape(state.xLabel)} ${number(rows[0].x)}</strong>` + rows.slice().reverse().map(({line, y, value}) => `<span>${state.multiple ? `<i class="series-swatch series-bg-${line.slot}"></i>` : ""}${state.multiple ? escape(line.label) + " " : ""}<b>${number(state.processed ? value : y)}</b>${state.processed ? `<small>${t("原始")} ${number(y)}</small>` : ""}</span>`).join("");
-    tip.hidden = false;
-    const panelRect = panel.getBoundingClientRect(), left = event.clientX - panelRect.left, top = event.clientY - panelRect.top;
-    tip.style.left = `${Math.min(left + 14, panelRect.width - tip.offsetWidth - 4)}px`;
-    tip.style.top = `${Math.max(4, top - tip.offsetHeight - 10)}px`;
+      const {data, fromFile, label, xLabel, yLabel, minX, maxX} = line;
+      const col = (Number.isInteger(data.background_column) ? data.columns?.[data.background_column] : data.background_column) || "bkg";
+      const background = fromFile ? t("背底：文件内置 ({col})", {col}) : t(options.background ? "背底：SNIP 自动估计" : "未扣背底");
+      const scale = t(options.normalize ? "已归一化" : options.background ? "未归一化" : "原始强度");
+      const count = data.points.length;
+      const details = [
+        t("X {x} · Y {y}", {x: data.labels?.[0] || xLabel, y: data.labels?.[1] || yLabel}),
+        t("数据点 {count}", {count}), t("横轴范围 {min}–{max}", {min: plotNumber(minX), max: plotNumber(maxX)}),
+        background, scale
+      ];
+      const warning = data.multi_segment ? `<p class="preview-warning">${escape(t("注意：文件中间存在备注或分段行，当前仅绘制第 1 段数据（{count} 点），完整内容请切换数值表或下载查看。", {count}))}</p>` : "";
+      return `<div class="preview-meta-row">${state.multiple ? `<strong>${escape(label)}</strong>` : ""}${details.map(detail => `<span>${escape(detail)}</span>`).join("")}${index === 0 ? zoomPill : ""}${warning}</div>`;
+    }).join("");
+    return `<div class="preview-meta-strip">${rows}</div>`;
   }
 
   function mountZoomableMedia(area, media, naturalWidthFn) {
@@ -1365,22 +1750,25 @@ function initialize() {
     wrap.className = "image-preview-wrap";
     const bar = document.createElement("div");
     bar.className = "image-preview-toolbar";
-    bar.innerHTML = `<button type="button" data-image-zoom="fit">${escape(t("适应窗口"))}</button><button type="button" data-image-zoom="1">${escape(t("原始大小"))}</button><button type="button" data-image-zoom="out" aria-label="${escape(t("缩小"))}">−</button><span class="zoom-readout">${escape(t("适应窗口"))}</span><button type="button" data-image-zoom="in" aria-label="${escape(t("放大"))}">+</button>`;
+    bar.innerHTML = `<button type="button" data-image-zoom="fit" aria-pressed="true">${escape(t("适应窗口"))}</button><button type="button" data-image-zoom="1" aria-pressed="false">${escape(t("原始大小"))}</button><button type="button" data-image-zoom="out" aria-label="${escape(t("缩小"))}">−</button><span class="zoom-readout">${escape(t("适应窗口"))}</span><button type="button" data-image-zoom="in" aria-label="${escape(t("放大"))}">+</button>`;
     const stage = document.createElement("div");
     stage.className = "image-preview-stage";
     stage.append(media);
     wrap.append(bar, stage);
     const readout = bar.querySelector(".zoom-readout");
+    const fitBtn = bar.querySelector('[data-image-zoom="fit"]');
+    const oneBtn = bar.querySelector('[data-image-zoom="1"]');
     const applyZoom = next => {
       imageZoom = next;
       const nw = naturalWidthFn() || 800;
+      fitBtn?.setAttribute("aria-pressed", String(!imageZoom));
+      oneBtn?.setAttribute("aria-pressed", String(imageZoom === 1));
       if (!imageZoom) {
         stage.classList.remove("is-zoomed");
-        media.style.width = "";
         readout.textContent = t("适应窗口");
       } else {
         stage.classList.add("is-zoomed");
-        media.style.width = `${Math.round(nw * imageZoom)}px`;
+        imageStageStyle?.setProperty("--image-preview-width", `${Math.round(nw * imageZoom)}px`);
         readout.textContent = `${Math.round(imageZoom * 100)}%`;
       }
     };
@@ -1403,9 +1791,13 @@ function initialize() {
   }
 
   async function renderPreview(file) {
+    if (!workspaceView) return;
     const version = ++previewVersion, area = $("workspace-preview");
     if (previewModeFile !== (file?.id || "")) { if (previewMode === "table") previewMode = "plot"; previewModeFile = file?.id || ""; }
+    if (plotZoomFile !== (file?.id || "")) { plotZoomRange = null; plotZoomFile = file?.id || ""; }
+    plotBrush = null;
     activePlot = null; previewFile = file;
+    plotWidth = area.clientWidth || plotWidth;
     area.innerHTML = "";
     if (!file) { area.textContent = t("尚未关联数据文件。"); return; }
     const url = `api/files/${encodeURIComponent(file.id)}/preview`;
@@ -1479,9 +1871,7 @@ function initialize() {
       if (!data.points.length) { area.innerHTML = `${axisPicker ? `<div class="overlay-controls">${axisPicker}</div>` : ""}<p>${t("未找到可绘图的前两列数值，显示表格预览。")}</p>${table}`; return; }
       const canOverlay = workspaceCsvFiles.length >= 2;
       if (previewMode === "overlay" && !canOverlay) previewMode = "plot";
-      const xLabel = axisName(data.labels[0], "x"), yLabel = axisName(data.labels[1], "y");
-      const isXrd = file.kind === "XRD" || xLabel === "2θ (°)";
-      const unit = isXrd ? "°" : "";
+      const isXrd = file.kind === "XRD" || axisName(data.labels?.[0], "x") === "2θ (°)";
       const aligned = item => Boolean(item?.background?.length && item.background.length === item.points.length);
       // Background method: "none" | "file" (bkg column stored in the CSV) | "snip" (automatic estimate).
       // Default for XRD is the file's bkg column when available; "file" falls back to SNIP for curves without one.
@@ -1499,8 +1889,13 @@ function initialize() {
         }
         return processedCache.get(key);
       };
-      const controls = (options, hasFile, needsWindow, showAxes = false) => `${showAxes ? axisPicker : ""}<div class="preview-switch plot-method" role="group" aria-label="${t("去背景方法")}"><span class="switch-label">${t("背底")}</span>${[["none", "不扣除"], ["file", "文件 bkg 列"], ["snip", "SNIP 自动估计"]].map(([value, label]) => `<button data-plot-method="${value}" aria-pressed="${options.method === value}" ${value === "file" && !hasFile ? `disabled title="${escape(t("没有可用的 bkg 列"))}"` : ""}>${t(label)}</button>`).join("")}</div><label class="plot-window" ${options.background && needsWindow ? "" : "hidden"}><span>${t("窗口")}</span><select data-plot-window>${[0.5, 1, 2, 4].map(value => `<option value="${value}" ${value === options.window ? "selected" : ""}>±${value}${unit}</option>`).join("")}</select></label><label class="overlay-normalize"><input type="checkbox" data-plot-normalize ${options.normalize ? "checked" : ""}>${t("归一化")}</label>`;
-      const helpFor = (options, fileCount, total) => {
+      const curve = (item, value, options, {slot, tag, label}) => ({
+        id: item.id, slot, label, data: value, raw: value.points, points: processed(options, item.id, value, tag),
+        xLabel: axisName(value.labels?.[0], "x"), yLabel: axisName(value.labels?.[1], "y"),
+        bragg: hasBraggAngle(item, value), fromFile: options.method === "file" && aligned(value)
+      });
+      const controls = (options, hasFile, needsWindow, unit) => `<div class="preview-switch plot-method" role="group" aria-label="${t("去背景方法")}"><span class="switch-label">${t("背底")}</span>${[["none", "不扣除"], ["file", "文件 bkg 列"], ["snip", "SNIP 自动估计"]].map(([value, label]) => `<button data-plot-method="${value}" aria-pressed="${options.method === value}" ${value === "file" && !hasFile ? `disabled title="${escape(t("没有可用的 bkg 列"))}"` : ""}>${t(label)}</button>`).join("")}</div><label class="plot-window" ${options.background && needsWindow ? "" : "hidden"}><span>${t("窗口")}</span><select data-plot-window>${[0.5, 1, 2, 4].map(value => `<option value="${value}" ${value === options.window ? "selected" : ""}>±${value}${unit}</option>`).join("")}</select></label><label class="overlay-normalize"><input type="checkbox" data-plot-normalize ${options.normalize ? "checked" : ""}>${t("归一化")}</label>`;
+      const helpFor = (options, fileCount, total, unit) => {
         const tail = options.normalize ? t("再按最大值归一化到 1。") : "";
         const keep = t("仅用于预览，原始文件不变；悬停可看原始强度。");
         if (options.method === "file" && fileCount === total) return t("已直接减去文件中的 bkg 列（精修拟合背底）。") + tail + keep;
@@ -1508,6 +1903,9 @@ function initialize() {
         if (options.background) return t(options.normalize ? "背底由 SNIP 算法自动估计（窗口 ±{window}{unit}）并扣除，再按最大值归一化到 1。比窗口更宽的起伏（如非晶包）会被当作背底，窗口应略大于最宽的衍射峰。仅用于预览，原始文件不变；悬停可看原始强度。" : "背底由 SNIP 算法自动估计（窗口 ±{window}{unit}）并扣除。比窗口更宽的起伏（如非晶包）会被当作背底，窗口应略大于最宽的衍射峰。仅用于预览，原始文件不变；悬停可看原始强度。", {window: options.window, unit});
         return options.normalize ? t("每条曲线按自身最小值–最大值缩放到 0–1；悬停可看原始值。") : t("原始数值，未平滑、未归一化。");
       };
+      const plotActions = state => state
+        ? `<div class="plot-actions">${state.zoomed ? `<button type="button" class="plot-action-btn is-active" data-plot-reset-zoom>${escape(t("重置区间"))}</button>` : ""}<button type="button" class="plot-action-btn" data-plot-export-svg><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span>${escape(t("导出 SVG"))}</span></button></div>`
+        : "";
       let plot = "";
       if (previewMode === "overlay") {
         syncOverlaySelection(file);
@@ -1517,28 +1915,37 @@ function initialize() {
         const hasFile = loaded.some(aligned);
         const options = resolve(hasFile);
         const samples = chosen.map(item => item.sample);
-        const series = chosen.map((item, index) => {
+        const series = chosen.flatMap((item, index) => {
+          const value = loaded[index];
+          if (!value?.points?.length) return [];
           const ax = previewAxes.get(item.id);
           const tag = ax ? `${ax.x},${ax.y}` : "";
-          return {id: item.id, slot: overlaySlots.get(item.id), raw: loaded[index]?.points || [], fromFile: options.method === "file" && aligned(loaded[index]), points: loaded[index]?.points?.length ? processed(options, item.id, loaded[index], tag) : [],
-            label: samples.filter(sample => sample === item.sample).length > 1 ? `${item.sample} · ${item.name}` : item.sample};
-        }).filter(item => item.points.length);
+          const label = samples.filter(sample => sample === item.sample).length > 1 ? `${item.sample} · ${item.name}` : item.sample;
+          return [curve(item, value, options, {slot: overlaySlots.get(item.id), tag, label})];
+        });
         const skipped = chosen.length - series.length;
-        const rendered = series.length ? plotSvg(series, {stack: overlayLayout === "stack", ...options, xLabel, yLabel}) : {html: `<p>${t("请至少勾选一条曲线。")}</p>`, state: null};
+        const axes = [...new Set(series.map(line => line.xLabel))], xLabel = axes.join(" / ");
+        const bragg = axes.length === 1 && series.every(line => line.bragg);
+        const unit = series.length && series.every(line => line.bragg) ? "°" : "";
+        const warning = axes.length > 1 ? `<p class="preview-warning">${escape(t("注意：叠图曲线的横轴列名不一致（{axes}），请核对单位。", {axes: xLabel}))}</p>` : "";
+        const rendered = series.length ? plotSvg(series, {stack: overlayLayout === "stack", ...options, xLabel, yLabel: series[0].yLabel, bragg, xRange: plotZoomRange}) : {html: `<p>${t("请至少勾选一条曲线。")}</p>`, state: null};
+        if (rendered.state && !rendered.state.zoomed && plotZoomRange) plotZoomRange = null;
         activePlot = rendered.state;
         const full = overlaySlots.size >= OVERLAY_MAX;
         const legend = workspaceCsvFiles.map(item => {
           const on = overlaySlots.has(item.id);
           return `<label class="overlay-item ${on ? "on" : ""}" title="${escape(item.name)}"><input type="checkbox" data-overlay-file="${escape(item.id)}" ${on ? "checked" : ""} ${!on && full ? "disabled" : ""}>${on ? `<i class="series-swatch series-bg-${overlaySlots.get(item.id)}"></i>` : `<i class="series-swatch empty"></i>`}<span>${escape(item.sample)}</span><small>${escape(item.name)}</small></label>`;
         }).join("");
-        plot = `<div class="overlay-controls"><div class="preview-switch" role="group" aria-label="${t("排列方式")}"><button data-overlay-layout="stack" aria-pressed="${overlayLayout === "stack"}">${t("堆叠")}</button><button data-overlay-layout="overlay" aria-pressed="${overlayLayout === "overlay"}">${t("重叠")}</button></div>${controls(options, hasFile, series.some(item => !item.fromFile), false)}</div>${rendered.html}<fieldset class="overlay-legend"><legend>${t("曲线（{count} / 最多 {max} 条）", {count: overlaySlots.size, max: OVERLAY_MAX})}</legend>${legend}</fieldset><p class="field-help">${helpFor(options, series.filter(item => item.fromFile).length, series.length)}${skipped ? " " + t("{count} 个文件无法绘图，已跳过。", {count: skipped}) : ""}</p>`;
+        plot = `<div class="overlay-controls"><div class="preview-switch" role="group" aria-label="${t("排列方式")}"><button data-overlay-layout="stack" aria-pressed="${overlayLayout === "stack"}">${t("堆叠")}</button><button data-overlay-layout="overlay" aria-pressed="${overlayLayout === "overlay"}">${t("重叠")}</button></div>${controls(options, hasFile, series.some(item => !item.fromFile), unit)}${wavelengthControl(bragg)}${plotActions(rendered.state)}</div>${warning}${previewMetadata(rendered.state, options)}${rendered.html}<fieldset class="overlay-legend"><legend>${t("曲线（{count} / 最多 {max} 条）", {count: overlaySlots.size, max: OVERLAY_MAX})}</legend>${legend}</fieldset><p class="field-help">${escape(helpFor(options, series.filter(item => item.fromFile).length, series.length, unit))}${skipped ? " " + escape(t("{count} 个文件无法绘图，已跳过。", {count: skipped})) : ""} ${escape(t("拖动横轴可放大区间，双击或点“重置区间”恢复全范围。"))}</p>`;
       } else if (previewMode === "plot") {
         const hasFile = aligned(data), options = resolve(hasFile);
-        const fromFile = options.method === "file";
-        const tag = `${curX},${curY}`;
-        const rendered = plotSvg([{id: file.id, slot: 0, label: file.sample, raw: data.points, points: processed(options, file.id, data, tag)}], {...options, xLabel, yLabel});
+        const line = curve(file, data, options, {slot: 0, tag: savedAxes ? `${curX},${curY}` : "", label: file.sample});
+        const {xLabel, yLabel, fromFile, bragg} = line;
+        const unit = bragg ? "°" : "";
+        const rendered = plotSvg([line], {...options, xLabel, yLabel, bragg, xRange: plotZoomRange});
+        if (rendered.state && !rendered.state.zoomed && plotZoomRange) plotZoomRange = null;
         activePlot = rendered.state;
-        plot = `<div class="overlay-controls">${controls(options, hasFile, !fromFile, true)}</div>${rendered.html}<p class="field-help">${options.background || options.normalize ? helpFor(options, fromFile ? 1 : 0, 1) : t("原始数值预览；未平滑、未归一化。")}</p>`;
+        plot = `<div class="overlay-controls">${axisPicker}${controls(options, hasFile, !fromFile, unit)}${wavelengthControl(bragg)}${plotActions(rendered.state)}</div>${previewMetadata(rendered.state, options)}${rendered.html}<p class="field-help">${escape(options.background || options.normalize ? helpFor(options, fromFile ? 1 : 0, 1, unit) : t("原始数值预览；未平滑、未归一化。"))} ${escape(t("拖动横轴可放大区间，双击或点“重置区间”恢复全范围。"))}</p>`;
       }
       const modes = [["plot", "曲线图"], ...(canOverlay ? [["overlay", "叠加对比"]] : []), ["table", "数值表"]];
       area.innerHTML = `<div class="preview-switch" role="group" aria-label="${t("数据预览")}">${modes.map(([mode, label]) => `<button data-preview-mode="${mode}" aria-controls="preview-${mode === "table" ? "table" : "plot"}" aria-pressed="${previewMode === mode}">${t(label)}</button>`).join("")}</div><div id="preview-plot" class="preview-panel" ${previewMode === "table" ? "hidden" : ""}>${plot}</div><div id="preview-table" class="preview-panel" ${previewMode !== "table" ? "hidden" : ""}>${table}</div>`;
@@ -1570,7 +1977,7 @@ function initialize() {
 
   async function load({conditional = false} = {}) {
     const version = ++loadVersion;
-    const result = await api("api/experiments", conditional && lastExperimentsEtag ? {etag: lastExperimentsEtag} : {});
+    const result = await api("api/experiments?compact=1", conditional && lastExperimentsEtag ? {etag: lastExperimentsEtag} : {});
     if (version !== loadVersion) return;
     if (result?.notModified) return;
     if (result._etag) lastExperimentsEtag = result._etag;
@@ -2116,6 +2523,9 @@ function initialize() {
     }
     const jump = event.target.closest("[data-editor-jump]");
     if (jump) {
+      for (const btn of $("editor-nav")?.querySelectorAll("[data-editor-jump]") || []) {
+        btn.setAttribute("aria-current", btn === jump ? "true" : "false");
+      }
       $(jump.dataset.editorJump)?.scrollIntoView({behavior: "smooth", block: "start"});
     }
   });
@@ -2220,8 +2630,6 @@ function initialize() {
   function selectProject(value) {
     if (projectId !== value) {
       workspaceKey = ""; workspaceSample = ""; workspaceFile = ""; chartCondition = null; keyFilterState.clear(); keyFilterSignature = "";
-      workspaceQueuedFiles = []; workspaceUploadKindTouched = false; updateWorkspaceFileLabel();
-      if ($("workspace-upload-error")) $("workspace-upload-error").hidden = true;
     }
     hasSavedProject = true;
     projectId = value;
@@ -2274,7 +2682,7 @@ function initialize() {
     $("catalog-name").value = "";
     $("catalog-error").hidden = true;
     renderCatalogDialog();
-    $("catalog-dialog").showModal();
+    showModalDialog($("catalog-dialog"));
     $("catalog-name").focus();
   }
 
@@ -2283,6 +2691,8 @@ function initialize() {
     if (catalogTarget === "project-select") selectProject(value);
     if (catalogTarget === "editor-project") changeEditorProject();
     if (catalogTarget.startsWith("editor-")) dirty = true;
+    if (catalogTarget === "upload-kind") detailUploadKindTouched = true;
+    if (catalogTarget === "workspace-upload-kind") workspaceUploadKindTouched = true;
     if (catalogTarget === "filter-kind") {
       if (workspaceView) workspaceKind = value;
       else dashboardTab = "records";
@@ -2593,7 +3003,10 @@ function initialize() {
     syncEditorNotes(true);
     dirty = false;
     applyEditorFields();
-    $("editor").showModal();
+    for (const [idx, btn] of [...($("editor-nav")?.querySelectorAll("[data-editor-jump]") || [])].entries()) {
+      btn.setAttribute("aria-current", idx === 0 ? "true" : "false");
+    }
+    showModalDialog($("editor"));
     updateSharedDraft();
     form.elements.namedItem("sample_id").focus();
   }
@@ -2810,7 +3223,7 @@ function initialize() {
     }).join("");
     showBulkStep(false);
     renderBulkReview();
-    $("bulk-editor").showModal();
+    showModalDialog($("bulk-editor"));
   }
 
   function showBulkStep(review) {
@@ -2919,8 +3332,9 @@ function initialize() {
     } finally { bulkBusy = false; syncBulkControls(); }
   });
 
-  const detailPendingFiles = () => detailQueuedFiles.length ? detailQueuedFiles : [...($("upload-files")?.files || [])];
-  const workspacePendingFiles = () => workspaceQueuedFiles.length ? workspaceQueuedFiles : [...($("workspace-upload-files")?.files || [])];
+  const detailPendingFiles = () => detailQueueOwner === detailId ? detailQueuedFiles : [];
+  const workspacePendingFiles = () => workspaceQueueOwner === currentSingleWorkspaceSample()?.id ? workspaceQueuedFiles : [];
+  const workspaceDefaultUploadKind = () => kinds.includes(workspaceKind) ? workspaceKind : kinds[0] || "";
 
   function updateFileLabel() {
     const files = detailPendingFiles();
@@ -2929,7 +3343,51 @@ function initialize() {
 
   function updateWorkspaceFileLabel() {
     const files = workspacePendingFiles();
-    if ($("workspace-file-selection")) $("workspace-file-selection").textContent = files.length ? t("已选择 {count} 个文件", {count: files.length}) : t("未选择文件");
+    const target = currentSingleWorkspaceSample();
+    $("workspace-file-selection").textContent = target
+      ? t(files.length ? "已选择 {count} 个文件（目标样品：{sample}）" : "目标样品：{sample} · 未选择文件", {count: files.length, sample: target.sample_id})
+      : t("未选择文件");
+  }
+
+  function clearDetailUploadQueue() {
+    detailQueuedFiles = [];
+    detailQueueOwner = "";
+    detailUploadKindTouched = false;
+    if ($("upload-files")) $("upload-files").value = "";
+    if ($("upload-error")) $("upload-error").hidden = true;
+    updateFileLabel();
+  }
+
+  function clearWorkspaceUploadQueue() {
+    workspaceQueuedFiles = [];
+    workspaceQueueOwner = "";
+    workspaceUploadKindTouched = false;
+    $("workspace-upload-files").value = "";
+    $("workspace-upload-error").hidden = true;
+    updateWorkspaceFileLabel();
+  }
+
+  function inferredUploadKind(files, fallback) {
+    const matches = new Set(files.map(file => inferCategoryFromFilename(file.name, kinds)).filter(Boolean));
+    return matches.size === 1 ? matches.values().next().value : fallback;
+  }
+
+  function queueDetailFiles(files) {
+    detailQueuedFiles = files;
+    detailQueueOwner = files.length ? detailId : "";
+    $("upload-files").value = "";
+    $("upload-error").hidden = true;
+    if (!detailUploadKindTouched) $("upload-kind").value = inferredUploadKind(files, kinds[0] || "");
+    updateFileLabel();
+  }
+
+  function queueWorkspaceFiles(files) {
+    workspaceQueuedFiles = files;
+    workspaceQueueOwner = files.length ? currentSingleWorkspaceSample()?.id || "" : "";
+    $("workspace-upload-files").value = "";
+    $("workspace-upload-error").hidden = true;
+    if (!workspaceUploadKindTouched) $("workspace-upload-kind").value = inferredUploadKind(files, workspaceDefaultUploadKind());
+    updateWorkspaceFileLabel();
   }
 
   function bindDropZone(element, onDropFiles, canAccept = () => true) {
@@ -3055,7 +3513,7 @@ function initialize() {
     historyRecord = recordId; historyDetail = null; undoPreview = null;
     $("history-error").hidden = true;
     $("history-content").textContent = t("正在读取…");
-    $("history-dialog").showModal();
+    showModalDialog($("history-dialog"));
     workflowControls(true);
     try { await loadHistory(); } catch (error) { showError("history-error", error.message); }
     finally { workflowControls(false); }
@@ -3171,7 +3629,7 @@ function initialize() {
     $("review-error").hidden = true;
     renderReviews();
     $("review-content").textContent = t("正在读取…");
-    if (!$("review-dialog").open) $("review-dialog").showModal();
+    if (!$("review-dialog").open) showModalDialog($("review-dialog"));
     workflowControls(true);
     try { reviewItems = (await api("api/reviews")).items; renderReviews(); }
     catch (error) { showError("review-error", error.message); }
@@ -3195,7 +3653,7 @@ function initialize() {
     for (const option of $("review-add-field").options) if (BUILTIN_OF[option.value]) option.hidden = option.disabled = !builtinEnabled(reviewProject, option.value);
     if ($("review-add-field").selectedOptions[0]?.disabled) $("review-add-field").value = [...$("review-add-field").options].find(option => !option.disabled)?.value ?? "";
     $("review-add-form").reset(); $("review-error").hidden = true;
-    $("review-dialog").showModal(); renderReviews(); $("review-add-title").focus();
+    showModalDialog($("review-dialog")); renderReviews(); $("review-add-title").focus();
   });
   for (const id of ["review-kind", "review-status", "review-search"]) $(id).addEventListener("input", renderReviews);
   $("review-content").addEventListener("click", event => {
@@ -3358,7 +3816,7 @@ function initialize() {
     $("file-error").hidden = true;
     fillFileDialog(record, file);
     setFileBusy(false);
-    $("file-dialog").showModal();
+    showModalDialog($("file-dialog"));
     $("file-name").focus();
   }
   function setFileBusy(busy) {
@@ -3499,7 +3957,7 @@ function initialize() {
   async function openTrash() {
     trashSelected = new Set(); trashRenaming = ""; trashDrafts = new Map(); trashItems = []; trashTotal = 0; trashScope = null;
     $("trash-error").hidden = true;
-    $("trash-dialog").showModal();
+    showModalDialog($("trash-dialog"));
     try { await loadTrash(); } catch (error) { showError("trash-error", error.message); }
   }
   async function restoreTrashItem(id) {
@@ -3674,7 +4132,7 @@ function initialize() {
     $("settings-project").innerHTML = projects.map(item => `<option value="${escape(item.id)}">${escape(projectLabel(item.id))}</option>`).join("");
     $("settings-project").value = project;
     $("settings-builtin").textContent = t("正在读取…"); $("settings-key-fields").textContent = "";
-    $("project-settings-dialog").showModal();
+    showModalDialog($("project-settings-dialog"));
     try { await loadProjectSettings(project); } catch (error) { showError("project-settings-error", error.message); }
   }
   function closeProjectSettings() {
@@ -3787,7 +4245,7 @@ function initialize() {
   }
   async function openConventions() {
     $("conventions-error").hidden = true;
-    $("conventions-dialog").showModal();
+    showModalDialog($("conventions-dialog"));
     conventionsBusy = true; syncConventionsControls();
     try { fillConventions(await api("api/local-catalog")); }
     catch (error) { showError("conventions-error", error.message); }
@@ -3920,7 +4378,7 @@ function initialize() {
     $("onboarding-project-name").value = projectLabel(projects[0]?.id || "default");
     $("onboarding-demo").checked = false;
     renderOnboarding();
-    $("onboarding-dialog").showModal();
+    showModalDialog($("onboarding-dialog"));
     $("onboarding-project-name").focus();
   }
   async function markOnboardingDone() {
@@ -4088,7 +4546,7 @@ function initialize() {
     $("ri-project").value = projectId && projects.some(item => item.id === projectId) ? projectId : projects[0]?.id || "default";
     $("records-import-error").hidden = true;
     resetImport();
-    $("records-import-dialog").showModal();
+    showModalDialog($("records-import-dialog"));
   }
   async function parseImportFile(sheet = "") {
     if (!riFile) return;
@@ -4221,7 +4679,7 @@ function initialize() {
   function openBackup() {
     $("backup-error").hidden = true;
     if (!$("backup-path").value) $("backup-path").value = backupStatus?.folder || "";
-    $("backup-dialog").showModal();
+    showModalDialog($("backup-dialog"));
     renderBackup();
     pollBackup();
   }
@@ -4267,8 +4725,9 @@ function initialize() {
     const bridge = window.pywebview?.api;
     if (!bridge || !fileId) return;
     try {
-      await bridge.open_attachment_external(fileId, target);
-      toast(t(target === "lab-plot-toolbox" ? "已打开 Lab Plot Toolbox 并在文件夹中选中只读副本，可直接拖入窗口。" : "已打开只读附件副本。"));
+      const result = await bridge.open_attachment_external(fileId, target);
+      if (result?.revealed_only) toast(t("该格式不在直接打开白名单内，已在文件夹中选中只读副本。"));
+      else toast(t(target === "lab-plot-toolbox" ? "已打开 Lab Plot Toolbox 并在文件夹中选中只读副本，可直接拖入窗口。" : "已打开只读附件副本。"));
     } catch (error) {
       toast(I18n.translateError(error?.message || String(error), language));
     }
@@ -4286,7 +4745,7 @@ function initialize() {
 
   function openDetail(id) {
     detailId = id;
-    detailQueuedFiles = [];
+    clearDetailUploadQueue();
     const record = records.find(item => item.id === id);
     if (!record) return;
     $("detail-title").textContent = recordLabel(record, "sample_id");
@@ -4308,49 +4767,82 @@ function initialize() {
     $("archive-record").textContent = t(record.archived ? "恢复记录" : "归档记录");
     $("upload-button").addEventListener("click", upload);
     $("choose-files").addEventListener("click", () => $("upload-files").click());
-    $("upload-files").addEventListener("change", () => { detailQueuedFiles = []; updateFileLabel(); });
+    const acceptDetailFiles = () => !uploading && $("detail").open && detailId === id && !record.archived;
+    $("upload-files").addEventListener("change", event => {
+      if (acceptDetailFiles() && event.target === $("upload-files")) queueDetailFiles([...(event.target.files || [])]);
+      else event.target.value = "";
+    });
+    $("upload-kind").addEventListener("change", () => { detailUploadKindTouched = true; });
     $("add-upload-kind").addEventListener("click", () => openCatalog("categories", "upload-kind"));
-    bindDropZone($("detail-content").querySelector(".upload-box"), files => {
-      detailQueuedFiles = files;
-      if ($("upload-files")) $("upload-files").value = "";
-      $("upload-error").hidden = true;
-      updateFileLabel();
-    }, () => !uploading && !record.archived);
+    bindDropZone($("detail-content").querySelector(".upload-box"), queueDetailFiles, acceptDetailFiles);
     renderDetailNotes(record);
     renderCatalogOptions();
     updateFileLabel();
-    if (!$("detail").open) $("detail").showModal();
+    if (!$("detail").open) showModalDialog($("detail"));
+  }
+
+  async function uploadSelectedFiles(record, kind, files, button) {
+    const identity = {project_id: record.project_id, sample_id: record.sample_id};
+    const endpoint = `api/experiments/${encodeURIComponent(record.id)}/files?`;
+    let completed = 0, lastFileId = "";
+    const errors = [], failedFiles = [];
+    for (const [index, file] of files.entries()) {
+      button.textContent = `${index + 1} / ${files.length}…`;
+      try {
+        const result = await api(endpoint + new URLSearchParams({name: file.name, kind, ...identity}), {
+          method: "POST", body: file, headers: {"Content-Type": "application/octet-stream"}
+        });
+        completed++;
+        if (result?.id) lastFileId = result.id;
+      } catch (error) {
+        failedFiles.push(file);
+        errors.push(`${file.name}: ${I18n.translateError(error.message, language)}`);
+      }
+    }
+    return {completed, lastFileId, errors, failedFiles};
   }
 
   async function upload() {
+    const id = detailId, shownRecord = records.find(record => record.id === id);
+    if (uploading || !$("detail").open || !shownRecord || shownRecord.archived) return;
     const files = detailPendingFiles();
     if (!files.length) return showError("upload-error", "请先选择数据文件。");
     if (files.some(file => file.size === 0 || file.size > 256 * 1024 * 1024)) return showError("upload-error", "请选择非空文件，且每个文件不超过 256 MB。");
-    const id = detailId, kind = $("upload-kind").value;
-    const shownRecord = records.find(record => record.id === id);
-    const identity = shownRecord ? {project_id: shownRecord.project_id, sample_id: shownRecord.sample_id} : {};
+    const kind = $("upload-kind").value;
     uploading = true;
     for (const key of ["upload-button", "upload-files", "upload-kind", "add-upload-kind", "choose-files", "language-switch"]) $(key).disabled = true;
     $("upload-error").hidden = true;
     for (const button of $("detail").querySelectorAll(".detail-actions button")) button.disabled = true;
-    let completed = 0;
-    const errors = [];
+    let currentQueue = files;
+    const current = () => $("detail").open && detailId === id && detailQueuedFiles === currentQueue;
     try {
-      for (const file of files) {
-        $("upload-button").textContent = `${completed + errors.length + 1} / ${files.length}…`;
-        try {
-          await api(`api/experiments/${encodeURIComponent(id)}/files?${new URLSearchParams({name: file.name, kind, ...identity})}`, {method: "POST", body: file, headers: {"Content-Type": "application/octet-stream"}});
-          completed++;
-        } catch (error) { errors.push(`${file.name}: ${I18n.translateError(error.message, language)}`); }
+      const {completed, errors, failedFiles} = await uploadSelectedFiles(shownRecord, kind, files, $("upload-button"));
+      if (current()) {
+        detailQueuedFiles = currentQueue = failedFiles;
+        detailQueueOwner = failedFiles.length ? id : "";
+        updateFileLabel();
       }
-      detailQueuedFiles = [];
-      if ($("upload-files")) $("upload-files").value = "";
       await load();
-      openDetail(id);
-      if (errors.length) showError("upload-error", t("已保存 {count} 个文件。", {count: completed}) + " " + errors.join("; "));
-      else toast(t("已保存 {count} 个文件副本。", {count: completed}));
+      if (current()) {
+        const kindTouched = detailUploadKindTouched;
+        openDetail(id);
+        if (failedFiles.length) {
+          detailQueuedFiles = failedFiles;
+          detailQueueOwner = id;
+          detailUploadKindTouched = kindTouched;
+          if (kinds.includes(kind)) $("upload-kind").value = kind;
+          updateFileLabel();
+        }
+      }
+      if (errors.length) {
+        const message = t("已保存 {count} 个文件。", {count: completed}) + " " + errors.join("; ");
+        if (current()) showError("upload-error", message);
+        else toast(message);
+      } else toast(t("已保存 {count} 个文件副本。", {count: completed}));
     } catch (error) {
-      showError("upload-error", t("文件处理已结束，但列表刷新失败。") + " " + I18n.translateError(error.message, language));
+      const message = t("文件处理已结束，但列表刷新失败。") + " " + I18n.translateError(error.message, language);
+      if (current()) showError("upload-error", message);
+      else toast(message);
     } finally {
       uploading = false;
       for (const key of ["upload-button", "upload-files", "upload-kind", "add-upload-kind", "choose-files", "language-switch"]) $(key).disabled = false;
@@ -4360,40 +4852,38 @@ function initialize() {
   }
 
   async function uploadWorkspace() {
-    const chosen = workspaceRecords();
-    if (chosen.length !== 1 || chosen[0].archived) return;
-    const targetRecord = chosen[0];
+    const targetRecord = currentSingleWorkspaceSample();
+    if (uploading || !targetRecord) return;
+    if (workspaceQueueOwner && workspaceQueueOwner !== targetRecord.id) clearWorkspaceUploadQueue();
     const files = workspacePendingFiles();
     if (!files.length) return showError("workspace-upload-error", "请先选择数据文件。");
     if (files.some(file => file.size === 0 || file.size > 256 * 1024 * 1024)) return showError("workspace-upload-error", "请选择非空文件，且每个文件不超过 256 MB。");
     const kind = $("workspace-upload-kind").value;
-    const identity = {project_id: targetRecord.project_id, sample_id: targetRecord.sample_id};
     uploading = true;
     for (const key of ["workspace-upload-button", "workspace-upload-files", "workspace-upload-kind", "add-workspace-upload-kind", "workspace-choose-files", "language-switch"]) $(key).disabled = true;
     $("workspace-upload-error").hidden = true;
-    let completed = 0, lastFileId = "";
-    const errors = [];
+    let currentQueue = files;
     try {
-      for (const file of files) {
-        $("workspace-upload-button").textContent = `${completed + errors.length + 1} / ${files.length}…`;
-        try {
-          const uploaded = await api(`api/experiments/${encodeURIComponent(targetRecord.id)}/files?${new URLSearchParams({name: file.name, kind, ...identity})}`, {method: "POST", body: file, headers: {"Content-Type": "application/octet-stream"}});
-          completed++;
-          if (uploaded?.id) lastFileId = uploaded.id;
-        } catch (error) { errors.push(`${file.name}: ${I18n.translateError(error.message, language)}`); }
-      }
-      workspaceQueuedFiles = [];
-      $("workspace-upload-files").value = "";
-      updateWorkspaceFileLabel();
-      if (lastFileId) {
-        workspaceFile = lastFileId;
-        if (workspaceKind && workspaceKind !== kind) workspaceKind = kind;
+      const {completed, lastFileId, errors, failedFiles} = await uploadSelectedFiles(targetRecord, kind, files, $("workspace-upload-button"));
+      if (workspaceQueuedFiles === currentQueue) {
+        workspaceQueuedFiles = currentQueue = failedFiles;
+        workspaceQueueOwner = failedFiles.length ? targetRecord.id : "";
+        updateWorkspaceFileLabel();
+        if (lastFileId) {
+          workspaceFile = lastFileId;
+          if (workspaceKind && workspaceKind !== kind) workspaceKind = kind;
+        }
       }
       await load();
-      if (errors.length) showError("workspace-upload-error", t("已保存 {count} 个文件。", {count: completed}) + " " + errors.join("; "));
-      else toast(t("已保存 {count} 个文件副本。", {count: completed}));
+      if (errors.length) {
+        const message = t("已保存 {count} 个文件。", {count: completed}) + " " + errors.join("; ");
+        if (workspaceQueuedFiles === currentQueue) showError("workspace-upload-error", message);
+        else toast(message);
+      } else toast(t("已保存 {count} 个文件副本。", {count: completed}));
     } catch (error) {
-      showError("workspace-upload-error", t("文件处理已结束，但列表刷新失败。") + " " + I18n.translateError(error.message, language));
+      const message = t("文件处理已结束，但列表刷新失败。") + " " + I18n.translateError(error.message, language);
+      if (workspaceQueuedFiles === currentQueue) showError("workspace-upload-error", message);
+      else toast(message);
     } finally {
       uploading = false;
       for (const key of ["workspace-upload-button", "workspace-upload-files", "workspace-upload-kind", "add-workspace-upload-kind", "workspace-choose-files", "language-switch"]) $(key).disabled = false;
@@ -4401,16 +4891,14 @@ function initialize() {
     }
   }
   $("workspace-choose-files").addEventListener("click", () => $("workspace-upload-files").click());
-  $("workspace-upload-files").addEventListener("change", () => { workspaceQueuedFiles = []; $("workspace-upload-error").hidden = true; updateWorkspaceFileLabel(); });
+  $("workspace-upload-files").addEventListener("change", event => {
+    if (!uploading && currentSingleWorkspaceSample()) queueWorkspaceFiles([...(event.target.files || [])]);
+    else event.target.value = "";
+  });
   $("workspace-upload-kind").addEventListener("change", () => { workspaceUploadKindTouched = true; });
   $("add-workspace-upload-kind").addEventListener("click", () => openCatalog("categories", "workspace-upload-kind"));
   $("workspace-upload-button").addEventListener("click", uploadWorkspace);
-  bindDropZone($("workspace-upload-box"), files => {
-    workspaceQueuedFiles = files;
-    $("workspace-upload-files").value = "";
-    $("workspace-upload-error").hidden = true;
-    updateWorkspaceFileLabel();
-  }, () => !uploading && !$("workspace-upload-box").hidden);
+  bindDropZone($("workspace-upload-box"), queueWorkspaceFiles, () => !uploading && Boolean(currentSingleWorkspaceSample()));
   const PASTE_IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/tiff": "tif", "image/bmp": "bmp"};
   const SAFE_PASTE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"]);
   document.addEventListener("paste", event => {
@@ -4420,10 +4908,9 @@ function initialize() {
     if (!images.length) images = [...(event.clipboardData.files || [])].filter(file => /^image\//i.test(file.type));
     if (!images.length) return;
     const openDialogs = [...document.querySelectorAll("dialog[open]")];
-    const detailActive = openDialogs.length === 1 && openDialogs[0].id === "detail" && !records.find(item => item.id === detailId)?.archived;
-    const workspaceActive = !openDialogs.length && workspaceView && workspaceRecords().length === 1 && !workspaceRecords()[0].archived;
-    if (!detailActive && !workspaceActive) return;
-    const targetRecord = detailActive ? records.find(item => item.id === detailId) : workspaceRecords()[0];
+    const detailActive = openDialogs.length === 1 && openDialogs[0].id === "detail";
+    const targetRecord = detailActive ? records.find(item => item.id === detailId) : !openDialogs.length && currentSingleWorkspaceSample();
+    if (!targetRecord || targetRecord.archived) return;
     const existingPending = detailActive ? detailPendingFiles() : workspacePendingFiles();
     const usedNames = new Set([
       ...existingPending.map(f => String(f.name || "").toLowerCase()),
@@ -4461,17 +4948,7 @@ function initialize() {
     }
     if (!named.length) return;
     event.preventDefault();
-    if (detailActive) {
-      detailQueuedFiles = [...existingPending, ...named];
-      if ($("upload-files")) $("upload-files").value = "";
-      $("upload-error").hidden = true;
-      updateFileLabel();
-    } else {
-      workspaceQueuedFiles = [...existingPending, ...named];
-      $("workspace-upload-files").value = "";
-      $("workspace-upload-error").hidden = true;
-      updateWorkspaceFileLabel();
-    }
+    (detailActive ? queueDetailFiles : queueWorkspaceFiles)([...existingPending, ...named]);
     toast(t("已从剪贴板载入 {count} 张图片，确认数据类别后点击“添加文件”。", {count: named.length}));
   });
 
@@ -4540,7 +5017,7 @@ function initialize() {
     $("export-template").disabled = !templateRevision;
     editTemplateDraft(templates[projectId]);
     templateDirty = false;
-    $("template-dialog").showModal();
+    showModalDialog($("template-dialog"));
   });
   $("template-form").addEventListener("input", event => {
     if (event.target.id !== "template-file") templateDirty = true;
@@ -4648,7 +5125,7 @@ function initialize() {
     $("import-kind").innerHTML = `<option value="" data-i18n="按文件名识别类别">${t("按文件名识别类别")}</option>` +
       kinds.map(kind => `<option data-kind-label="${escape(kind)}" value="${escape(kind)}">${escape(I18n.dataKind(kind, language))}</option>`).join("");
     renderImportRows();
-    $("import-dialog").showModal();
+    showModalDialog($("import-dialog"));
   });
   function stageFolderImportFiles(files, forceNameRule = false) {
     if (importing || !files.length) return;
@@ -4703,14 +5180,11 @@ function initialize() {
     if (importing || !folderFiles.size) return;
     const mode = $("import-rule").value, delimiter = $("import-separator").value;
     const fallbackKind = $("import-kind").value;
-    const experimentalKinds = kinds.filter(kind => /^[A-Za-z][A-Za-z0-9-]*$/.test(kind));
     const files = [...folderFiles].map(([path, file]) => {
       const parts = path.split("/");
       const stem = file.name.replace(/\.[^.]+$/, "");
       const sample = mode === "directory" ? (parts.length > 2 ? parts[1] : "") : (delimiter ? stem.split(delimiter, 1)[0] : stem);
-      const tokens = " " + path.toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ";
-      const alternatives = experimentalKinds.filter(kind => tokens.includes(" " + kind.toLowerCase().replace(/-/g, " ") + " "));
-      return {path, size: file.size, sample_id: sample.trim(), kind: fallbackKind || (alternatives.length === 1 ? alternatives[0] : ""),
+      return {path, size: file.size, sample_id: sample.trim(), kind: fallbackKind || inferCategoryFromFilename(path, kinds),
         ...folderOverrides.get(path)};
     });
     const payload = {project_id: importProject, create: $("import-create").checked,
@@ -4871,7 +5345,7 @@ function initialize() {
     const label = t(dark ? "切换到浅色主题" : "切换到深色主题");
     $("theme-switch").setAttribute("aria-label", label);
     $("theme-switch").title = label;
-    document.querySelector('meta[name="theme-color"]').content = dark ? "#1e1e1e" : "#ffffff";
+    document.querySelector('meta[name="theme-color"]').content = dark ? "#1c1e22" : "#ffffff";
   }
 
   function applyLanguage() {
@@ -4891,14 +5365,16 @@ function initialize() {
     render();
     if ($("detail").open) {
       const record = records.find(item => item.id === detailId);
-      $("detail-title").textContent = recordLabel(record, "sample_id");
-      $("detail-series").textContent = recordLabel(record, "series") || t("未分类");
-      $("detail-project").textContent = projectLabel(record.project_id);
-      $("detail-result-content").innerHTML = resultHtml(record);
-      renderDetailNotes(record);
-      $("archive-record").textContent = t(record.archived ? "恢复记录" : "归档记录");
-      $("updated-time").textContent = new Date(record.updated_at).toLocaleString(language === "en" ? "en-US" : "zh-CN");
-      updateFileLabel();
+      if (record) {
+        $("detail-title").textContent = recordLabel(record, "sample_id");
+        $("detail-series").textContent = recordLabel(record, "series") || t("未分类");
+        $("detail-project").textContent = projectLabel(record.project_id);
+        $("detail-result-content").innerHTML = resultHtml(record);
+        renderDetailNotes(record);
+        $("archive-record").textContent = t(record.archived ? "恢复记录" : "归档记录");
+        $("updated-time").textContent = new Date(record.updated_at).toLocaleString(language === "en" ? "en-US" : "zh-CN");
+        updateFileLabel();
+      }
     }
     if ($("comparison").open) { renderComparison(); clearComparisonXrd(); }
     if ($("template-dialog").open) $("template-project").textContent = projectLabel(templateProject);
@@ -5015,18 +5491,25 @@ function initialize() {
 
   $("experiment-view").addEventListener("click", () => {
     workspaceView = true;
-    render();
+    render({tabOnly: true});
     if (matchMedia("(max-width: 720px)").matches) { document.body.classList.add("sidebar-collapsed"); syncSidebar(); }
   });
-  $("experiment-search").addEventListener("input", render);
-  $("workspace-status-filter").addEventListener("change", render);
+  $("experiment-search").addEventListener("input", () => render({tabOnly: true}));
+  $("workspace-status-filter").addEventListener("change", () => render({tabOnly: true}));
   $("experiment-order").addEventListener("change", () => {
     try { localStorage.setItem("catalog-experiment-order", $("experiment-order").value); } catch {}
-    render();
+    render({tabOnly: true});
   });
-  $("dashboard-overview-tab").addEventListener("click", () => changeView(false));
-  $("dashboard-records-tab").addEventListener("click", () => { dashboardTab = "records"; render(); });
-  $("dashboard-condition-field").addEventListener("change", render);
+  $("dashboard-overview-tab").addEventListener("click", () => {
+    if (!workspaceView && !archived && !$("filter-kind").value && !chartCondition) {
+      dashboardTab = "overview";
+      render({tabOnly: true});
+    } else {
+      changeView(false);
+    }
+  });
+  $("dashboard-records-tab").addEventListener("click", () => { dashboardTab = "records"; render({tabOnly: true}); });
+  $("dashboard-condition-field").addEventListener("change", () => { dashboardDomDirty = true; render({tabOnly: true}); });
   $("dashboard-condition-table").addEventListener("click", event => {
     const experiment = event.target.closest("[data-condition-experiment]");
     if (experiment) return openWorkspace(experiment.dataset.conditionExperiment);
@@ -5042,8 +5525,6 @@ function initialize() {
   function openWorkspace(key) {
     workspaceKey = key;
     workspaceSample = ""; workspaceFile = ""; workspaceKind = "";
-    workspaceQueuedFiles = []; workspaceUploadKindTouched = false; updateWorkspaceFileLabel();
-    if ($("workspace-upload-error")) $("workspace-upload-error").hidden = true;
     $("experiment-search").value = ""; $("workspace-status-filter").value = "";
     $("experiment-view").click();
     $("workspace-experiment-title").focus();
@@ -5052,7 +5533,7 @@ function initialize() {
   document.querySelector(".stats").addEventListener("click", event => {
     const action = event.target.closest("[data-stat-action]")?.dataset.statAction;
     if (action === "workspace") $("experiment-view").click();
-    else if (action === "records") { dashboardTab = "records"; render(); }
+    else if (action === "records") { dashboardTab = "records"; render({tabOnly: true}); }
     else if (action === "missing") { clearRecordFilters(); changeView(false, "", {field: "missing", value: ""}); }
   });
 
@@ -5074,7 +5555,12 @@ function initialize() {
     }).join("") || `<p class="global-empty">${t("没有匹配的实验")}</p>`;
     if (globalMatches.length) $("global-search").setAttribute("aria-activedescendant", `global-option-${globalIndex}`); else $("global-search").removeAttribute("aria-activedescendant");
   }
-  function closeGlobal() { $("global-results").hidden = true; $("global-search").setAttribute("aria-expanded", "false"); }
+  function closeGlobal() {
+    $("global-results").hidden = true;
+    $("global-search").setAttribute("aria-expanded", "false");
+    $("global-search").removeAttribute("aria-activedescendant");
+    globalIndex = 0;
+  }
   function chooseGlobal(key) {
     if (!key) return;
     $("global-search").value = ""; closeGlobal();
@@ -5085,10 +5571,17 @@ function initialize() {
   $("global-search").addEventListener("keydown", event => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      if ($("global-results").hidden) {
+        if ($("global-search").value.trim()) renderGlobalResults();
+        return;
+      }
       if (!globalMatches.length) return;
       globalIndex = (globalIndex + (event.key === "ArrowDown" ? 1 : -1) + globalMatches.length) % globalMatches.length;
       renderGlobalResults();
-    } else if (event.key === "Enter") { event.preventDefault(); chooseGlobal(globalMatches[globalIndex]?.key); }
+    } else if (event.key === "Enter" && !$("global-results").hidden && globalMatches.length) {
+      event.preventDefault();
+      chooseGlobal(globalMatches[globalIndex]?.key);
+    }
     else if (event.key === "Escape") { if (!$("global-results").hidden) { event.preventDefault(); closeGlobal(); } else $("global-search").blur(); }
   });
   $("global-results").addEventListener("mousedown", event => event.preventDefault());
@@ -5112,16 +5605,25 @@ function initialize() {
     if (!button) return;
     workspaceKey = button.dataset.workspaceKey;
     workspaceSample = ""; workspaceFile = "";
-    workspaceQueuedFiles = []; workspaceUploadKindTouched = false; updateWorkspaceFileLabel();
-    if ($("workspace-upload-error")) $("workspace-upload-error").hidden = true;
-    render();
+    render({tabOnly: true});
     [...$("experiment-list").children].find(item => item.dataset.workspaceKey === workspaceKey)?.focus();
+  });
+  $("experiment-list").addEventListener("keydown", event => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const items = [...$("experiment-list").querySelectorAll("[data-workspace-key]")];
+    if (!items.length) return;
+    const current = event.target.closest("[data-workspace-key]");
+    const idx = items.indexOf(current);
+    if (idx < 0) return;
+    event.preventDefault();
+    const nextIdx = event.key === "Home" ? 0
+      : event.key === "End" ? items.length - 1
+      : Math.max(0, Math.min(items.length - 1, idx + (event.key === "ArrowDown" ? 1 : -1)));
+    items[nextIdx]?.focus();
   });
   $("workspace-sample").addEventListener("change", event => {
     workspaceSample = event.target.value; workspaceFile = "";
-    workspaceQueuedFiles = []; workspaceUploadKindTouched = false; updateWorkspaceFileLabel();
-    if ($("workspace-upload-error")) $("workspace-upload-error").hidden = true;
-    render();
+    render({tabOnly: true});
   });
   function syncWorkspaceStatus() {
     const chosen = workspaceRecords(), value = $("workspace-status").value;
@@ -5169,6 +5671,11 @@ function initialize() {
     if (method && !method.disabled) { plotPrefs.method = method.dataset.plotMethod; return rerenderPreview(`[data-plot-method="${plotPrefs.method}"]`); }
     const layout = event.target.closest("[data-overlay-layout]");
     if (layout) { overlayLayout = layout.dataset.overlayLayout; return rerenderPreview(`[data-overlay-layout="${overlayLayout}"]`); }
+    if (event.target.closest("[data-plot-reset-zoom]")) {
+      plotZoomRange = null;
+      return rerenderPreview(".csv-plot");
+    }
+    if (event.target.closest("[data-plot-export-svg]")) return exportPlotSvg();
   });
   $("workspace-preview").addEventListener("change", event => {
     if (event.target.matches("[data-preview-axis]") && previewFile) {
@@ -5182,26 +5689,106 @@ function initialize() {
         else x = prev && prev.y !== y ? prev.y : [...(xSel?.options || [])].map(option => Number(option.value)).find(v => v !== y) ?? x;
       }
       previewAxes.set(previewFile.id, {x, y});
+      plotZoomRange = null;
       return rerenderPreview(`[data-preview-axis="${axis}"]`);
     }
     if (event.target.matches("[data-plot-normalize]")) { plotPrefs.normalize = event.target.checked; return rerenderPreview("[data-plot-normalize]"); }
     if (event.target.matches("[data-plot-window]")) { plotPrefs.window = Number(event.target.value); return rerenderPreview("[data-plot-window]"); }
+    if (event.target.id === "plot-wavelength") {
+      plotWavelength = event.target.value;
+      const readout = activePlot?.readout;
+      if (readout) drawPlotHover($("workspace-preview").querySelector(".csv-plot"), readout.x, readout.pointIndex);
+      return;
+    }
     const id = event.target.dataset.overlayFile;
     if (id) { toggleOverlayFile(id, event.target.checked); rerenderPreview(`[data-overlay-file="${id}"]`); }
   });
-  $("workspace-preview").addEventListener("pointermove", showPlotHover);
+  $("workspace-preview").addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    const svg = event.target.closest?.(".csv-plot.is-zoomable"), state = activePlot;
+    if (!svg || !state) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const vx = (event.clientX - rect.left) / rect.width * state.VW;
+    if (vx < state.L || vx > state.R) return;
+    plotBrush = {svg, pointerId: event.pointerId, startClientX: event.clientX, startVx: vx, curVx: vx, dragging: false};
+    try { svg.setPointerCapture?.(event.pointerId); } catch {}
+  });
+  $("workspace-preview").addEventListener("pointermove", event => {
+    const svg = event.target.closest?.(".csv-plot"), state = activePlot;
+    if (plotBrush && state && plotBrush.svg === svg) {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const rawVx = (event.clientX - rect.left) / rect.width * state.VW;
+      plotBrush.curVx = Math.max(state.L, Math.min(state.R, rawVx));
+      if (!plotBrush.dragging && Math.abs(event.clientX - plotBrush.startClientX) > 8) {
+        plotBrush.dragging = true;
+        hidePlotHover();
+      }
+      if (plotBrush.dragging) {
+        const brush = svg.querySelector(".plot-brush");
+        if (brush) {
+          const x0 = Math.min(plotBrush.startVx, plotBrush.curVx);
+          const w = Math.abs(plotBrush.curVx - plotBrush.startVx);
+          brush.setAttribute("x", x0.toFixed(1));
+          brush.setAttribute("width", w.toFixed(1));
+          brush.removeAttribute("hidden");
+        }
+        return;
+      }
+    }
+    showPlotHover(event);
+  });
+  function finishPlotBrush(apply) {
+    if (!plotBrush) return;
+    const brush = plotBrush, state = activePlot;
+    plotBrush = null;
+    brush.svg.querySelector(".plot-brush")?.setAttribute("hidden", "");
+    if (!apply || !brush.dragging || !state) return;
+    const minVx = Math.min(brush.startVx, brush.curVx);
+    const maxVx = Math.max(brush.startVx, brush.curVx);
+    if (maxVx - minVx <= 2) return;
+    const x1 = state.xmin + (minVx - state.L) / (state.R - state.L) * (state.xmax - state.xmin);
+    const x2 = state.xmin + (maxVx - state.L) / (state.R - state.L) * (state.xmax - state.xmin);
+    if (Number.isFinite(x1) && Number.isFinite(x2) && x2 > x1) {
+      plotZoomRange = {min: x1, max: x2};
+      rerenderPreview(".csv-plot");
+    }
+  }
+  $("workspace-preview").addEventListener("pointerup", () => finishPlotBrush(true));
+  $("workspace-preview").addEventListener("pointercancel", () => finishPlotBrush(false));
+  $("workspace-preview").addEventListener("dblclick", event => {
+    if (event.target.closest?.(".csv-plot.is-zoomable") && plotZoomRange) {
+      plotZoomRange = null;
+      rerenderPreview(".csv-plot");
+    }
+  });
+  $("workspace-preview").addEventListener("pointerleave", () => { if (!plotBrush?.dragging) hidePlotHover(); });
+  $("workspace-preview").addEventListener("keydown", event => {
+    const svg = event.target.closest?.(".csv-plot"), state = activePlot;
+    if (!svg || !state) return;
+    if (event.key === "Escape") { event.preventDefault(); return hidePlotHover(); }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const points = state.prepared.lines[0].points;
+    if (!points.length) return;
+    const delta = (event.key === "ArrowRight" ? 1 : -1) * (event.shiftKey ? 10 : 1);
+    let index;
+    if (state.zoomed && state.activePointIndex === -1) {
+      const firstInView = points.findIndex(([px]) => px >= state.xmin && px <= state.xmax);
+      index = firstInView >= 0 ? firstInView : 0;
+    } else {
+      index = Math.max(0, Math.min(points.length - 1, state.activePointIndex + delta));
+    }
+    drawPlotHover(svg, points[index][0], index);
+  });
   let plotResizeTimer, plotWidth = 0;
   window.addEventListener("resize", () => {
     clearTimeout(plotResizeTimer);
     plotResizeTimer = setTimeout(() => {
       const width = $("workspace-preview").clientWidth;
-      if (activePlot && previewFile && Math.abs(width - plotWidth) > 40) { plotWidth = width; renderPreview(previewFile); }
+      if (workspaceView && activePlot && previewFile && Math.abs(width - plotWidth) > 40) { plotWidth = width; renderPreview(previewFile); }
     }, 200);
-  });
-  $("workspace-preview").addEventListener("pointerleave", () => {
-    $("workspace-preview").querySelector(".plot-hover")?.setAttribute("hidden", "");
-    const tip = $("workspace-preview").querySelector(".plot-tooltip");
-    if (tip) tip.hidden = true;
   });
   $("workspace-add-sample").addEventListener("click", () => { const group = currentWorkspaceGroup(); if (group) edit(null, false, group.number, group.projectId); });
   $("workspace-open-record").addEventListener("click", () => { const chosen = workspaceRecords(); if (chosen.length === 1) openDetail(chosen[0].id); });
@@ -5241,7 +5828,7 @@ function initialize() {
   });
   function setIndexWidth(value) {
     const width = Math.round(Math.max(190, Math.min(420, value)));
-    $("workspace-layout").style.setProperty("--index-width", width + "px");
+    layoutStyle?.setProperty("--index-width", width + "px");
     $("experiment-resizer").setAttribute("aria-valuenow", String(width));
     try { localStorage.setItem("catalog-index-width", String(width)); } catch {}
   }
@@ -5286,8 +5873,8 @@ function initialize() {
     render();
     document.querySelector(`[data-select="${id}"]`)?.focus();
   });
-  for (const id of ["search", "temp-min", "temp-max", "time-min", "time-max"]) $(id).addEventListener("input", render);
-  for (const id of ["filter-status", "filter-kind", "filter-precursor", "filter-solvent", "filter-phase", "filter-morphology", "filter-result-confirmation", "filter-outcome"]) $(id).addEventListener("change", render);
+  for (const id of ["search", "temp-min", "temp-max", "time-min", "time-max"]) $(id).addEventListener("input", () => render());
+  for (const id of ["filter-status", "filter-kind", "filter-precursor", "filter-solvent", "filter-phase", "filter-morphology", "filter-result-confirmation", "filter-outcome"]) $(id).addEventListener("change", () => render());
   function clearRecordFilters() {
     chartCondition = null;
     keyFilterState.clear(); keyFilterSignature = "";
@@ -5388,7 +5975,7 @@ function initialize() {
     $("comparison-xrd-files").replaceChildren();
     $("comparison-xrd-normalize").checked = false;
     clearComparisonXrd();
-    $("comparison").showModal();
+    showModalDialog($("comparison"));
     renderComparison();
   });
   $("close-comparison").addEventListener("click", () => $("comparison").close());
@@ -5440,9 +6027,13 @@ function initialize() {
     try {
       const chosen = await bridge.pick_folder(desktopInfo?.data_dir || "");
       if (!chosen) return;
-      await bridge.switch_data_dir(chosen);
-      toast(t("正在切换到所选实验库目录…"));
-      await bridge.close_window?.();
+      const result = await bridge.switch_data_dir(chosen);
+      if (result?.pending) {
+        toast(t("新窗口正在打开，就绪后可手动关闭当前窗口。"));
+      } else {
+        toast(t("正在切换到所选实验库目录…"));
+        await bridge.close_window?.();
+      }
     } catch (error) {
       toast(I18n.translateError(error?.message || String(error), language));
     }

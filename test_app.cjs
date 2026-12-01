@@ -76,7 +76,7 @@ assert.deepEqual(filterRecords(grouped, {query: "XY-I-279"}).map(r => r.id).sort
   assert.equal(pool[0].precursor, "PA12", "Stored value is untouched");
 }
 {
-  const {niceTicks, prepareSeries} = require("./web/app.js");
+  const {niceTicks, prepareSeries, nearestIndex} = require("./web/app.js");
   assert.deepEqual(niceTicks(10, 90, 6), [10, 20, 30, 40, 50, 60, 70, 80, 90]);
   assert.deepEqual(niceTicks(2044, 17560, 4), [5000, 10000, 15000]);
   assert.deepEqual(niceTicks(0, 1, 4), [0, 0.25, 0.5, 0.75, 1]);
@@ -89,6 +89,16 @@ assert.deepEqual(filterRecords(grouped, {query: "XY-I-279"}).map(r => r.id).sort
   const stacked = prepareSeries([a, b], {stack: true, normalize: true});
   assert.ok(stacked.lines[1].low + stacked.lines[1].offset > stacked.lines[0].high + stacked.lines[0].offset, "Stacked curves do not overlap");
   assert.equal(prepareSeries([a, b], {stack: false}).lines[1].offset, 0);
+  const cycle = [[0, 10], [5, 100], [1, 20], [2, 30], [6, 4]];
+  const line = prepareSeries([{points: cycle}]).lines[0];
+  assert.equal(line.order, "nonmono");
+  assert.equal(line.points, cycle, "Preparation preserves acquisition order");
+  assert.deepEqual(line.points[nearestIndex(line.points, 5, line.order)], [5, 100]);
+  for (const [order, points] of [["asc", [[1, 4], [3, 5], [7, 6]]], ["desc", [[7, 6], [3, 5], [1, 4]]]]) {
+    const sorted = prepareSeries([{points}]).lines[0];
+    assert.deepEqual([sorted.order, sorted.minX, sorted.maxX], [order, 1, 7]);
+    assert.deepEqual(points[nearestIndex(points, 4, sorted.order)], [3, 5]);
+  }
 }
 assert.deepEqual(groups.find(group => group.number === "XY-III-352").records.map(r => r.sample_id), ["XY-III-352-01", "XY-III-352-10", "XY-III-352-redo"]);
 assert.equal(groups.at(-1).dataset, true);
@@ -254,10 +264,24 @@ console.log("Passed: file bkg column subtraction.");
 console.log("Passed: sample result filters, evidence comparison and nested save recovery.");
 
 {
+  const {inferCategoryFromFilename} = require("./web/app.js");
+  const kinds = ["XRD", "SEM", "TEM", "XPS", "Raman", "NMR", "FTIR", "UV-Vis", "PL", "TGA", "DSC", "BET", "ICP", "DFT", "CV", "EIS", "LSV"];
+  for (const kind of kinds) assert.equal(inferCategoryFromFilename(`sample_${kind.toLowerCase()}-2.csv`, kinds), kind);
+  assert.equal(inferCategoryFromFilename("run-HRTEM.tiff", kinds), "TEM");
+  assert.equal(inferCategoryFromFilename("run-HRTEM.tiff", [...kinds, "HRTEM"]), "HRTEM");
+  assert.equal(inferCategoryFromFilename("run_ir.csv", kinds), "FTIR");
+  assert.equal(inferCategoryFromFilename("run_UV.csv", kinds), "UV-Vis");
+  assert.equal(inferCategoryFromFilename("run_UV-Vis.csv", [...kinds, "UV"]), "UV-Vis");
+  assert.equal(inferCategoryFromFilename("run_xrdSEM.csv", kinds), "");
+  assert.equal(inferCategoryFromFilename("run_xrd_SEM.csv", kinds), "");
+  assert.equal(inferCategoryFromFilename("run_Raman.csv", ["XRD"]), "");
+}
+
+{
   // TIFF decoder (8-bit RGB, 16-bit grayscale auto-stretch, PackBits, LZW + Predictor=2) & search-cache invalidation.
   const {decodeTiff, invalidateSearchCache} = require("./web/app.js");
 
-  function buildTiff({width, height, bps, spp, photo, compression = 1, predictor = 1, stripBytes}) {
+  function buildTiff({width, height, bps, spp, photo, compression = 1, predictor = 1, orientation, rowsPerStrip = height, stripBytes}) {
     const tags = [
       [256, 3, 1, width],
       [257, 3, 1, height],
@@ -265,8 +289,9 @@ console.log("Passed: sample result filters, evidence comparison and nested save 
       [259, 3, 1, compression],
       [262, 3, 1, photo],
       [273, 4, 1, 0], // StripOffsets patched below
+      ...(orientation === undefined ? [] : [[274, 3, 1, orientation]]),
       [277, 3, 1, spp],
-      [278, 3, 1, height],
+      [278, 3, 1, rowsPerStrip],
       [279, 4, 1, stripBytes.length],
       ...(predictor > 1 ? [[317, 3, 1, predictor]] : [])
     ];
@@ -386,17 +411,32 @@ console.log("Passed: sample result filters, evidence comparison and nested save 
     return {buf: out, dataOffset};
   }
 
-  // 6a) PackBits literal overflow clamping & truncated run-length
+  // 6a) Compressed and raw strips must supply pixels for the complete image.
   const packOverflow = decodeTiff(buildTiff({
     width: 2, height: 1, bps: 8, spp: 1, photo: 1, compression: 32773,
     stripBytes: Uint8Array.from([0x05, 10, 20, 30, 40, 50, 60])
   }));
   assert.deepEqual([...packOverflow.rgba], [10, 10, 10, 255, 20, 20, 20, 255], "PackBits literal exceeding expected length clamps cleanly");
-  const packTrunc = decodeTiff(buildTiff({
-    width: 2, height: 1, bps: 8, spp: 1, photo: 1, compression: 32773,
-    stripBytes: Uint8Array.from([0x00, 77, 0xfe])
-  }));
-  assert.deepEqual([...packTrunc.rgba], [77, 77, 77, 255, 0, 0, 0, 255], "PackBits truncated run-length stops cleanly");
+  const grayscale = {width: 2, height: 1, bps: 8, spp: 1, photo: 1};
+  for (const truncated of [[0x00, 77, 0xfe], [0x02, 77, 88]]) {
+    assert.throws(() => decodeTiff(buildTiff({...grayscale, compression: 32773, stripBytes: Uint8Array.from(truncated)})), /Truncated TIFF PackBits/);
+  }
+  assert.throws(() => decodeTiff(buildTiff({...grayscale, compression: 5, stripBytes: pack9BitCodes([256, 77, 257])})), /Corrupt TIFF LZW/);
+  assert.throws(() => decodeTiff(buildTiff({...grayscale, stripBytes: Uint8Array.of(77)})), /Truncated TIFF uncompressed data/);
+  assert.throws(() => decodeTiff(buildTiff({...grayscale, height: 2, rowsPerStrip: 1, stripBytes: Uint8Array.of(77, 88)})), /Incomplete TIFF strips/);
+
+  const rotated = decodeTiff(buildTiff({...grayscale, orientation: 6, stripBytes: Uint8Array.of(77, 88)}));
+  assert.deepEqual([rotated.width, rotated.height, [...rotated.rgba]], [1, 2, [77, 77, 77, 255, 88, 88, 88, 255]]);
+  const orientations = [
+    [1, 2, 3, 4, 5, 6], [3, 2, 1, 6, 5, 4], [6, 5, 4, 3, 2, 1], [4, 5, 6, 1, 2, 3],
+    [1, 4, 2, 5, 3, 6], [4, 1, 5, 2, 6, 3], [6, 3, 5, 2, 4, 1], [3, 6, 2, 5, 1, 4],
+  ];
+  for (const [index, expected] of orientations.entries()) {
+    const image = decodeTiff(buildTiff({...grayscale, width: 3, height: 2, orientation: index + 1, stripBytes: Uint8Array.of(1, 2, 3, 4, 5, 6)}));
+    assert.deepEqual([image.width, image.height], index >= 4 ? [2, 3] : [3, 2]);
+    assert.deepEqual([...image.rgba], expected.flatMap(value => [value, value, value, 255]));
+  }
+  assert.throws(() => decodeTiff(buildTiff({...grayscale, orientation: 9, stripBytes: Uint8Array.of(77, 88)})), /Unsupported TIFF orientation/);
 
   // 6b) Giant private IFD tag (e.g. FEI/Gatan metadata tag 50839 with count=100,000,000) is skipped without OOM
   {
@@ -540,6 +580,14 @@ console.log("Passed: TIFF decoder (8/16/32-bit, PackBits, LZW+Predictor, bounds/
   assert.equal(I18n.translateError("本地约定格式不正确：bad field", "en"), "Invalid local conventions format: bad field");
   assert.equal(I18n.translateError("附件文件缺失：xrd.csv", "en"), "Attachment file is missing: xrd.csv");
   assert.equal(I18n.translateError("附件校验失败：xrd.csv", "en"), "Attachment checksum failed: xrd.csv");
+  assert.equal(I18n.translateError("来源照片缺失：photo.tiff", "en"), "Source photo is missing: photo.tiff");
+  assert.equal(I18n.translateError("来源照片校验失败：photo.tiff", "en"), "Source photo checksum failed: photo.tiff");
+  assert.equal(I18n.translateError("附件或来源照片的内部编号无效，备份未完成：photo.tiff", "en"), "The backup could not finish because an attachment or source photo has an invalid internal ID: photo.tiff");
+  const formulaError = "含未缓存的公式结果，请先在 Excel 中保存计算结果后再导入。";
+  const formulaEnglish = "Contains an uncached spreadsheet formula; save calculated values in Excel before importing.";
+  assert.equal(I18n.translateError(formulaError, "en"), formulaEnglish);
+  assert.equal(I18n.translateError(`第 2 行 Temperature：${formulaError}`, "en"), `Row 2 · Temperature: ${formulaEnglish}`);
+  assert.equal(I18n.translateError("备份目录包含符号链接或重定向路径，已拒绝写入。", "en"), "Backup folder contains a symbolic link or redirected path; write refused.");
   const expectedErrors = [
     "项目设置格式不正确。",
     "关键字段最多支持 8 项。",
@@ -571,5 +619,83 @@ console.log("Passed: TIFF decoder (8/16/32-bit, PackBits, LZW+Predictor, bounds/
     assert.equal(/[\u3400-\u9fff]/u.test(translated), false, `Untranslated CJK remaining in: ${translated}`);
   }
   assert.equal(I18n.translate("原始数值预览；未平滑、未归一化。", "en"), "Raw numeric preview; unsmoothed and unnormalized.");
+  for (const key of ["重置区间", "导出 SVG", "已导出 SVG 谱图。"]) {
+    const enVal = I18n.translate(key, "en");
+    assert.notEqual(enVal, key);
+    assert.equal(/[\u3400-\u9fff]/u.test(enVal), false);
+  }
 }
 console.log("Passed: bilingual error translations and pywebview prefix stripping.");
+
+{
+  // Peak-preserving pixel-bucket decimation & standalone SVG export
+  const {decimatePolylinePoints, sanitizeExportFilename, buildStandalonePlotSvg, prepareSeries, niceTicks} = require("./web/app.js");
+
+  // 1) Sparse curve passes through untouched
+  const sparse = [[10, 1], [20, 5], [30, 2]];
+  assert.equal(decimatePolylinePoints(sparse, 800), sparse);
+
+  // 2) Dense 20,000-point scan with single-point sharp spike & sharp dip
+  const dense = [];
+  for (let i = 0; i < 20000; i++) {
+    const x = 10 + i * (80 / 19999);
+    let y = 100 + Math.sin(i / 50) * 10;
+    if (i === 8031) y = 98765; // single-point sharp diffraction peak
+    if (i === 12864) y = -420; // single-point sharp negative dip
+    dense.push([x, y]);
+  }
+  const spike = dense[8031], dip = dense[12864];
+  const dec = decimatePolylinePoints(dense, 700);
+  assert.ok(dec.length < 3000, `Expected < 3000 decimated points, got ${dec.length}`);
+  assert.ok(dec.length > 700, `Expected > 700 decimated points, got ${dec.length}`);
+  assert.deepEqual(dec[0], dense[0], "First point preserved");
+  assert.deepEqual(dec.at(-1), dense.at(-1), "Last point preserved");
+  assert.ok(dec.some(p => p[0] === spike[0] && p[1] === spike[1]), "Single-point sharp spike must be preserved");
+  assert.ok(dec.some(p => p[0] === dip[0] && p[1] === dip[1]), "Single-point sharp dip must be preserved");
+  for (let i = 1; i < dec.length; i++) assert.ok(dec[i][0] >= dec[i - 1][0], "Monotonic X ordering preserved");
+
+  // 3) Cyclic voltammetry (non-monotonic X turnaround) preserves turnaround vertex & reverse-sweep spike
+  const cyclic = [];
+  for (let i = 0; i < 3000; i++) cyclic.push([i / 2999, Math.sin(i / 200)]);
+  for (let i = 1; i <= 3000; i++) {
+    const x = 1 - i / 3000;
+    const y = i === 1500 ? -88.5 : -Math.cos(i / 200);
+    cyclic.push([x, y]);
+  }
+  const turnaround = cyclic[2999];
+  const reverseSpike = cyclic[2999 + 1500];
+  const decCyclic = decimatePolylinePoints(cyclic, 400);
+  assert.ok(decCyclic.length < 3500, `Expected cyclic decimation < 3500, got ${decCyclic.length}`);
+  assert.ok(decCyclic.some(p => p[0] === turnaround[0] && p[1] === turnaround[1]), "Cyclic X turnaround vertex preserved");
+  assert.ok(decCyclic.some(p => p[0] === reverseSpike[0] && p[1] === reverseSpike[1]), "Reverse-sweep spike preserved");
+
+  // 4) Zoomed X range retains points in range + immediate boundary neighbors
+  const zoomed = decimatePolylinePoints(dense, 700, {min: 40, max: 42});
+  assert.ok(zoomed.length < dense.length);
+  assert.ok(zoomed[0][0] < 40 && zoomed[1][0] >= 40, "Left boundary neighbor retained");
+  assert.ok(zoomed.at(-1)[0] > 42 && zoomed.at(-2)[0] <= 42, "Right boundary neighbor retained");
+
+  // 5) Filename sanitization & standalone SVG builder
+  assert.equal(sanitizeExportFilename('Sample A/B:C*?"<>|  1'), "Sample_A_B_C_1");
+  const prepared = prepareSeries([
+    {slot: 0, label: "S1 <alpha>", points: [[10, 0], [20, 100], [30, 10]]},
+    {slot: 1, label: "S2 & beta", points: [[10, 5], [20, 60], [30, 20]]}
+  ], {stack: false});
+  const sx = x => 64 + (x - 10) / 20 * 706;
+  const sy = y => 266 - y / 100 * 240;
+  const svg = buildStandalonePlotSvg({
+    prepared, sx, sy, L: 64, R: 770, T: 26, B: 266, VW: 800, VH: 316,
+    xTicks: niceTicks(10, 30, 4), yTicks: niceTicks(0, 100, 4),
+    xLabel: "2θ (°)", yTitle: "Intensity (a.u.)", multiple: true, stack: false
+  }, {title: "Plot <1> & 2", subtitle: "Zoomed 10–30"});
+  assert.match(svg, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+  assert.match(svg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  assert.match(svg, /fill="#ffffff"/);
+  assert.match(svg, /stroke="#246ac3"/);
+  assert.match(svg, /stroke="#eb6834"/);
+  assert.match(svg, /Plot &lt;1&gt; &amp; 2/);
+  assert.match(svg, /S1 &lt;alpha&gt;/);
+  assert.match(svg, /S2 &amp; beta/);
+  assert.doesNotMatch(svg, /plot-hover|plot-brush|tabindex/);
+}
+console.log("Passed: peak-preserving decimation and standalone SVG export.");

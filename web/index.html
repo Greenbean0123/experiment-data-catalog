@@ -7,7 +7,7 @@
   <title>实验数据目录 · 实验管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%232f8ee5'/%3E%3Cpath d='M10 15h11l4 4h13v18H10z' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="theme.css">
-  <link rel="stylesheet" href="style.css">
+  <link id="catalog-style" rel="stylesheet" href="style.css">
   <script src="i18n.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -51,21 +51,21 @@
       <p class="nav-label" data-i18n="工作空间">工作空间</p>
       <button class="nav-item active" id="active-view" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span data-i18n="实验管理">实验管理</span><b id="nav-count">0</b></button>
       <button class="nav-item" id="experiment-view" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg><span data-i18n="实验工作台">实验工作台</span></button>
-      <button class="nav-item" id="review-view"><svg class="icon" aria-hidden="true"><use href="#i-filter"/></svg><span data-i18n="待核对清单">待核对清单</span></button>
-      <button class="nav-item" id="history-view"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span data-i18n="修改历史">修改历史</span></button>
+      <button class="nav-item" id="review-view" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-filter"/></svg><span data-i18n="待核对清单">待核对清单</span></button>
+      <button class="nav-item" id="history-view" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span data-i18n="修改历史">修改历史</span></button>
       <button class="nav-item" id="archived-view" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg><span data-i18n="已归档">已归档</span><b id="archive-count">0</b></button>
       <p class="nav-label" data-i18n="数据筛选">数据筛选</p>
       <div id="category-nav"></div>
       <p class="nav-label" data-i18n="数据管理">数据管理</p>
-      <button class="nav-item" id="manage-template"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span data-i18n="实验模板">实验模板</span></button>
-      <button class="nav-item" id="project-settings-view"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span data-i18n="项目设置">项目设置</span></button>
-      <button class="nav-item" id="conventions-view"><svg class="icon" aria-hidden="true"><use href="#i-language"/></svg><span data-i18n="本地约定">本地约定</span></button>
-      <button class="nav-item" id="records-import-view"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="导入台账">导入台账</span></button>
+      <button class="nav-item" id="manage-template" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span data-i18n="实验模板">实验模板</span></button>
+      <button class="nav-item" id="project-settings-view" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span data-i18n="项目设置">项目设置</span></button>
+      <button class="nav-item" id="conventions-view" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-language"/></svg><span data-i18n="本地约定">本地约定</span></button>
+      <button class="nav-item" id="records-import-view" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="导入台账">导入台账</span></button>
       <button class="nav-item" id="demo-view"><svg class="icon" aria-hidden="true"><use href="#i-flask"/></svg><span data-i18n="示例实验库">示例实验库</span></button>
-      <button class="nav-item" id="folder-import"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="导入文件夹">导入文件夹</span></button>
-      <button class="nav-item" id="manage-categories"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span data-i18n="数据类别">数据类别</span></button>
-      <button class="nav-item" id="trash-view"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg><span data-i18n="回收站">回收站</span><b id="trash-count">0</b></button>
-      <button class="nav-item" id="backup-view"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="完整备份">完整备份</span><b id="backup-badge" class="backup-badge" hidden>!</b></button>
+      <button class="nav-item" id="folder-import" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="导入文件夹">导入文件夹</span></button>
+      <button class="nav-item" id="manage-categories" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span data-i18n="数据类别">数据类别</span></button>
+      <button class="nav-item" id="trash-view" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg><span data-i18n="回收站">回收站</span><b id="trash-count">0</b></button>
+      <button class="nav-item" id="backup-view" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="完整备份">完整备份</span><b id="backup-badge" class="backup-badge" hidden>!</b></button>
     </nav>
     <div class="sidebar-bottom"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg><div class="sidebar-bottom-meta"><strong data-i18n="本地工作区">本地工作区</strong><small id="sidebar-data-note" data-i18n="数据由你自己保管">数据由你自己保管</small><button type="button" id="switch-data-dir" class="quiet sidebar-switch-dir" hidden data-i18n="切换数据目录…">切换数据目录…</button></div></div>
   </aside>
@@ -292,7 +292,7 @@
       <div class="dialog-footer"><button type="button" id="cancel-bulk" data-i18n="取消">取消</button><button type="button" id="back-bulk" hidden data-i18n="返回修改">返回修改</button><button type="submit" id="preview-bulk" class="primary" data-i18n="预览变更">预览变更</button><button type="button" id="confirm-bulk" class="primary" hidden data-i18n="确认批量保存">确认批量保存</button></div>
     </form>
   </dialog>
-  <div id="toast" class="toast" role="status" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <div id="session-banner" class="session-banner" role="alert" hidden><span data-i18n="会话已失效，请从启动入口重新打开实验数据目录。">会话已失效，请从启动入口重新打开实验数据目录。</span><span class="muted" data-i18n="未保存的内容仍在当前页面，可先复制保存。">未保存的内容仍在当前页面，可先复制保存。</span></div>
   <dialog id="history-dialog" class="workflow-dialog" aria-labelledby="history-title">
     <div class="dialog-header"><div><h2 id="history-title" data-i18n="修改历史">修改历史</h2><p id="history-subtitle" class="dialog-subtitle"></p></div><button id="close-history" class="icon-button" data-i18n-aria-label="关闭">×</button></div>
