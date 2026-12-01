@@ -252,3 +252,324 @@ console.log("Passed: file bkg column subtraction.");
   assert.equal(recordMatchesPayload(saved, {...payload, lab_data: {template_revision: 0}}), true);
 }
 console.log("Passed: sample result filters, evidence comparison and nested save recovery.");
+
+{
+  // TIFF decoder (8-bit RGB, 16-bit grayscale auto-stretch, PackBits, LZW + Predictor=2) & search-cache invalidation.
+  const {decodeTiff, invalidateSearchCache} = require("./web/app.js");
+
+  function buildTiff({width, height, bps, spp, photo, compression = 1, predictor = 1, stripBytes}) {
+    const tags = [
+      [256, 3, 1, width],
+      [257, 3, 1, height],
+      [258, 3, Array.isArray(bps) ? bps.length : 1, bps],
+      [259, 3, 1, compression],
+      [262, 3, 1, photo],
+      [273, 4, 1, 0], // StripOffsets patched below
+      [277, 3, 1, spp],
+      [278, 3, 1, height],
+      [279, 4, 1, stripBytes.length],
+      ...(predictor > 1 ? [[317, 3, 1, predictor]] : [])
+    ];
+    const ifdOffset = 8;
+    const extraStart = ifdOffset + 2 + tags.length * 12 + 4;
+    let cursor = extraStart;
+    const extras = [];
+    for (const tag of tags) {
+      if (Array.isArray(tag[3]) && tag[3].length * 2 > 4) {
+        const buf = Buffer.alloc(tag[3].length * 2);
+        tag[3].forEach((val, idx) => buf.writeUInt16LE(val, idx * 2));
+        tag[3] = cursor;
+        extras.push(buf);
+        cursor += buf.length;
+      }
+    }
+    const dataOffset = cursor;
+    tags.find(t => t[0] === 273)[3] = dataOffset;
+    const total = dataOffset + stripBytes.length;
+    const out = Buffer.alloc(total);
+    out.write("II", 0, "ascii");
+    out.writeUInt16LE(42, 2);
+    out.writeUInt32LE(ifdOffset, 4);
+    out.writeUInt16LE(tags.length, ifdOffset);
+    tags.forEach(([id, type, count, val], idx) => {
+      const p = ifdOffset + 2 + idx * 12;
+      out.writeUInt16LE(id, p);
+      out.writeUInt16LE(type, p + 2);
+      out.writeUInt32LE(count, p + 4);
+      if (Array.isArray(val)) {
+        val.forEach((v, i) => out.writeUInt16LE(v, p + 8 + i * 2));
+      } else if (type === 3 && count === 1) {
+        out.writeUInt16LE(val, p + 8);
+      } else {
+        out.writeUInt32LE(val, p + 8);
+      }
+    });
+    let ep = extraStart;
+    for (const buf of extras) { buf.copy(out, ep); ep += buf.length; }
+    Buffer.from(stripBytes).copy(out, dataOffset);
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+  }
+
+  // 1) Uncompressed 8-bit RGB 2x1
+  const rgbBuf = buildTiff({
+    width: 2, height: 1, bps: [8, 8, 8], spp: 3, photo: 2,
+    stripBytes: Uint8Array.from([255, 10, 20, 30, 40, 50])
+  });
+  const rgb = decodeTiff(rgbBuf);
+  assert.equal(rgb.width, 2);
+  assert.equal(rgb.height, 1);
+  assert.deepEqual([...rgb.rgba], [255, 10, 20, 255, 30, 40, 50, 255]);
+
+  // 2) 16-bit grayscale 2x1 auto-stretched from [1000, 5000] -> [0, 255]
+  const g16Raw = Buffer.alloc(4);
+  g16Raw.writeUInt16LE(1000, 0);
+  g16Raw.writeUInt16LE(5000, 2);
+  const g16 = decodeTiff(buildTiff({width: 2, height: 1, bps: 16, spp: 1, photo: 1, stripBytes: g16Raw}));
+  assert.deepEqual([...g16.rgba], [0, 0, 0, 255, 255, 255, 255, 255]);
+
+  // 3) PackBits 8-bit grayscale 4x1 (run of 3x 200, then literal 50)
+  // PackBits: -2 (0xfe) + 200 -> three 200s; 0 + 50 -> one 50
+  const pack = decodeTiff(buildTiff({
+    width: 4, height: 1, bps: 8, spp: 1, photo: 1, compression: 32773,
+    stripBytes: Uint8Array.from([0xfe, 200, 0x00, 50])
+  }));
+  assert.deepEqual([...pack.rgba], [200, 200, 200, 255, 200, 200, 200, 255, 200, 200, 200, 255, 50, 50, 50, 255]);
+
+  // 4) LZW + Predictor=2 (horizontal differencing) 2x1 RGB:
+  // Original pixels: [100, 50, 25] and [110, 65, 25] -> differenced bytes: [100, 50, 25, 10, 15, 0]
+  // MSB-first 9-bit codes: CLEAR(256), 100, 50, 25, 10, 15, 0, EOI(257)
+  function pack9BitCodes(codes) {
+    let bits = "";
+    for (const c of codes) bits += c.toString(2).padStart(9, "0");
+    while (bits.length % 8) bits += "0";
+    const bytes = new Uint8Array(bits.length / 8);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(bits.slice(i * 8, i * 8 + 8), 2);
+    return bytes;
+  }
+  const lzw = decodeTiff(buildTiff({
+    width: 2, height: 1, bps: [8, 8, 8], spp: 3, photo: 2, compression: 5, predictor: 2,
+    stripBytes: pack9BitCodes([256, 100, 50, 25, 10, 15, 0, 257])
+  }));
+  assert.deepEqual([...lzw.rgba], [100, 50, 25, 255, 110, 65, 25, 255]);
+
+  // 5) Search cache invalidation across alias & revision changes
+  const cachedSample = record("cache-1", {precursor: "RAW_SALT", notes: "初始备注", revision: 1});
+  assert.equal(filterRecords([cachedSample], {query: "canonical salt"}).length, 0);
+  configureCatalog({...localCatalog, precursor_aliases: [...localCatalog.precursor_aliases, {label: "Canonical Salt", aliases: ["RAW_SALT"]}]});
+  assert.equal(filterRecords([cachedSample], {query: "canonical salt"}).length, 1, "configureCatalog invalidates cached search text");
+  cachedSample.notes = "退火后结晶";
+  cachedSample.revision = 2;
+  assert.equal(filterRecords([cachedSample], {query: "退火后结晶"}).length, 1, "revision bump invalidates cached search text");
+  invalidateSearchCache();
+  configureCatalog(localCatalog);
+
+  // 6) Hardened TIFF decoder regression tests (HIGH-04)
+  function buildRawTiff(tagEntries, payload = Buffer.alloc(0)) {
+    const ifdOffset = 8;
+    const dataOffset = ifdOffset + 2 + tagEntries.length * 12 + 4;
+    const out = Buffer.alloc(dataOffset + payload.length);
+    out.write("II", 0, "ascii");
+    out.writeUInt16LE(42, 2);
+    out.writeUInt32LE(ifdOffset, 4);
+    out.writeUInt16LE(tagEntries.length, ifdOffset);
+    tagEntries.forEach(([id, type, count, val], idx) => {
+      const p = ifdOffset + 2 + idx * 12;
+      out.writeUInt16LE(id, p);
+      out.writeUInt16LE(type, p + 2);
+      out.writeUInt32LE(count, p + 4);
+      if (type === 3 && count === 1) out.writeUInt16LE(val, p + 8);
+      else if (type === 8 && count === 1) out.writeInt16LE(val, p + 8);
+      else if (type === 9 && count === 1) out.writeInt32LE(val, p + 8);
+      else out.writeUInt32LE(val, p + 8);
+    });
+    if (payload.length) Buffer.from(payload).copy(out, dataOffset);
+    return {buf: out, dataOffset};
+  }
+
+  // 6a) PackBits literal overflow clamping & truncated run-length
+  const packOverflow = decodeTiff(buildTiff({
+    width: 2, height: 1, bps: 8, spp: 1, photo: 1, compression: 32773,
+    stripBytes: Uint8Array.from([0x05, 10, 20, 30, 40, 50, 60])
+  }));
+  assert.deepEqual([...packOverflow.rgba], [10, 10, 10, 255, 20, 20, 20, 255], "PackBits literal exceeding expected length clamps cleanly");
+  const packTrunc = decodeTiff(buildTiff({
+    width: 2, height: 1, bps: 8, spp: 1, photo: 1, compression: 32773,
+    stripBytes: Uint8Array.from([0x00, 77, 0xfe])
+  }));
+  assert.deepEqual([...packTrunc.rgba], [77, 77, 77, 255, 0, 0, 0, 255], "PackBits truncated run-length stops cleanly");
+
+  // 6b) Giant private IFD tag (e.g. FEI/Gatan metadata tag 50839 with count=100,000,000) is skipped without OOM
+  {
+    const dataOff = 8 + 2 + 10 * 12 + 4;
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 1],
+      [273, 4, 1, dataOff], [277, 3, 1, 1], [278, 3, 1, 1], [279, 4, 1, 2],
+      [50839, 1, 100000000, 0]
+    ], Uint8Array.from([42, 84]));
+    const decoded = decodeTiff(buf);
+    assert.deepEqual([...decoded.rgba], [42, 42, 42, 255, 84, 84, 84, 255], "Private metadata IFD tags are ignored");
+  }
+
+  // 6c) Excessive count on allowed tag rejected
+  {
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 2], [257, 3, 1, 1], [273, 4, 70000, 0]
+    ]);
+    assert.throws(() => decodeTiff(buf), /Unsupported TIFF tag count/);
+  }
+
+  // 6d) samplesPerPixel=0 / 5, mixed bitsPerSample, unsupported predictor, 32-bit float RGB
+  assert.throws(() => decodeTiff(buildTiff({width: 2, height: 1, bps: 8, spp: 0, photo: 1, stripBytes: Uint8Array.from([1, 2])})), /Unsupported TIFF samplesPerPixel/);
+  assert.throws(() => decodeTiff(buildTiff({width: 2, height: 1, bps: 8, spp: 5, photo: 2, stripBytes: new Uint8Array(10)})), /Unsupported TIFF samplesPerPixel/);
+  assert.throws(() => decodeTiff(buildTiff({width: 2, height: 1, bps: [8, 16, 8], spp: 3, photo: 2, stripBytes: new Uint8Array(8)})), /Unsupported TIFF bitsPerSample/);
+  assert.throws(() => decodeTiff(buildTiff({width: 2, height: 1, bps: 8, spp: 1, photo: 1, predictor: 3, stripBytes: Uint8Array.from([1, 2])})), /Unsupported TIFF predictor/);
+  assert.throws(() => decodeTiff(buildTiff({width: 2, height: 1, bps: 32, spp: 1, photo: 1, predictor: 2, stripBytes: new Uint8Array(8)})), /Unsupported TIFF predictor/);
+  {
+    const dataOff = 8 + 2 + 10 * 12 + 4;
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 1], [257, 3, 1, 1], [258, 3, 1, 32], [259, 3, 1, 1], [262, 3, 1, 2],
+      [273, 4, 1, dataOff], [277, 3, 1, 3], [278, 3, 1, 1], [279, 4, 1, 12], [339, 3, 1, 3]
+    ], new Uint8Array(12));
+    assert.throws(() => decodeTiff(buf), /Unsupported TIFF sample format/);
+  }
+
+  // 6e) TileWidth=0 and out-of-bounds/truncated tiles + valid partial-edge tiled TIFF
+  {
+    const dataOff = 8 + 2 + 10 * 12 + 4;
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 1],
+      [277, 3, 1, 1], [322, 3, 1, 0], [323, 3, 1, 1], [324, 4, 1, dataOff], [325, 4, 1, 2]
+    ], Uint8Array.from([10, 20]));
+    assert.throws(() => decodeTiff(buf), /Invalid TIFF tile dimensions/);
+  }
+  {
+    // Valid 3x2 tiled TIFF with 2x2 tiles (rightmost column clipped cleanly)
+    const dataOff = 8 + 2 + 10 * 12 + 4;
+    const tileOffBuf = Buffer.alloc(8);
+    tileOffBuf.writeUInt32LE(dataOff + 16, 0);
+    tileOffBuf.writeUInt32LE(dataOff + 20, 4);
+    const tileCntBuf = Buffer.alloc(8);
+    tileCntBuf.writeUInt32LE(4, 0);
+    tileCntBuf.writeUInt32LE(4, 4);
+    const pixels = Uint8Array.from([10, 20, 40, 50, 30, 99, 60, 99]);
+    const payload = Buffer.concat([tileOffBuf, tileCntBuf, Buffer.from(pixels)]);
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 3], [257, 3, 1, 2], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 1],
+      [277, 3, 1, 1], [322, 3, 1, 2], [323, 3, 1, 2], [324, 4, 2, dataOff], [325, 4, 2, dataOff + 8]
+    ], payload);
+    const tiled = decodeTiff(buf);
+    assert.deepEqual([...tiled.rgba], [
+      10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255,
+      40, 40, 40, 255, 50, 50, 50, 255, 60, 60, 60, 255
+    ]);
+  }
+
+  // 6f) Missing StripByteCounts with StripOffsets past EOF (negative inferred len) throws instead of returning blank
+  {
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 1],
+      [273, 4, 1, 999999], [277, 3, 1, 1], [278, 3, 1, 1]
+    ]);
+    assert.throws(() => decodeTiff(buf), /Truncated TIFF strip/);
+  }
+
+  // 6g) Uncompressed + Predictor=2 must NEVER mutate the caller's Uint8Array input buffer
+  {
+    const ab = buildTiff({
+      width: 2, height: 1, bps: 8, spp: 1, photo: 1, compression: 1, predictor: 2,
+      stripBytes: Uint8Array.from([100, 20])
+    });
+    const input = new Uint8Array(ab);
+    const beforeCopy = new Uint8Array(input);
+    const decoded = decodeTiff(input);
+    assert.deepEqual([...decoded.rgba], [100, 100, 100, 255, 120, 120, 120, 255]);
+    assert.deepEqual([...input], [...beforeCopy], "decodeTiff must not mutate caller's Uint8Array");
+  }
+
+  // 6h) 32-bit float grayscale two-pass streaming auto-stretch handles NaN/Infinity cleanly
+  {
+    const f32 = Buffer.alloc(12);
+    f32.writeFloatLE(NaN, 0);
+    f32.writeFloatLE(10.0, 4);
+    f32.writeFloatLE(30.0, 8);
+    const dataOff = 8 + 2 + 10 * 12 + 4;
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 3], [257, 3, 1, 1], [258, 3, 1, 32], [259, 3, 1, 1], [262, 3, 1, 1],
+      [273, 4, 1, dataOff], [277, 3, 1, 1], [278, 3, 1, 1], [279, 4, 1, 12], [339, 3, 1, 3]
+    ], f32);
+    const decoded = decodeTiff(buf);
+    assert.deepEqual([...decoded.rgba], [0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255]);
+  }
+  {
+    const allNan = Buffer.alloc(8);
+    allNan.writeFloatLE(NaN, 0);
+    allNan.writeFloatLE(Infinity, 4);
+    const dataOff = 8 + 2 + 10 * 12 + 4;
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 32], [259, 3, 1, 1], [262, 3, 1, 1],
+      [273, 4, 1, dataOff], [277, 3, 1, 1], [278, 3, 1, 1], [279, 4, 1, 8], [339, 3, 1, 3]
+    ], allNan);
+    const decoded = decodeTiff(buf);
+    assert.deepEqual([...decoded.rgba], [0, 0, 0, 255, 0, 0, 0, 255]);
+  }
+
+  // 6i) Non-multiple-of-3 palette uses integer palLen
+  {
+    const dataOff = 8 + 2 + 10 * 12 + 4;
+    const cmap = Buffer.alloc(14);
+    [0, 65535, 0, 32768, 0, 16384, 65535].forEach((v, idx) => cmap.writeUInt16LE(v, idx * 2));
+    const payload = Buffer.concat([cmap, Buffer.from([1])]);
+    const {buf} = buildRawTiff([
+      [256, 3, 1, 1], [257, 3, 1, 1], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 3],
+      [273, 4, 1, dataOff + 14], [277, 3, 1, 1], [278, 3, 1, 1], [279, 4, 1, 1], [320, 3, 7, dataOff]
+    ], payload);
+    const pal = decodeTiff(buf);
+    assert.deepEqual([...pal.rgba], [255, 128, 64, 255]);
+  }
+}
+console.log("Passed: TIFF decoder (8/16/32-bit, PackBits, LZW+Predictor, bounds/hardening) and search cache invalidation.");
+
+{
+  // Bilingual error translation coverage & Python pywebview exception prefix stripping (LOW-07)
+  assert.equal(I18n.translateError("ValueError: 请选择数据目录。", "en"), "Choose a data folder.");
+  assert.equal(I18n.translateError("ValueError: 请选择数据目录。", "zh"), "请选择数据目录。");
+  assert.equal(I18n.translateError("RuntimeError: 未找到 Lab Plot Toolbox。", "en"), "Lab Plot Toolbox was not found.");
+  assert.equal(I18n.translateError("PermissionError: 该文件类型存在执行风险，无法直接打开，请下载后检查。", "en"), "This file type cannot be launched directly for safety; download it to inspect manually.");
+  assert.equal(I18n.translateError("FileNotFoundError: 找不到来源照片。", "en"), "Source photo not found.");
+  assert.equal(I18n.translateError("OSError: 无法打开目标数据目录，请检查目录状态。", "en"), "Could not open the target data folder; please check the folder status.");
+  assert.equal(I18n.translateError("本地约定格式不正确：bad field", "en"), "Invalid local conventions format: bad field");
+  assert.equal(I18n.translateError("附件文件缺失：xrd.csv", "en"), "Attachment file is missing: xrd.csv");
+  assert.equal(I18n.translateError("附件校验失败：xrd.csv", "en"), "Attachment checksum failed: xrd.csv");
+  const expectedErrors = [
+    "项目设置格式不正确。",
+    "关键字段最多支持 8 项。",
+    "关键字段不能重复。",
+    "物相预设最多支持 20 项，每项最多 80 个字符。",
+    "物相预设不能重复。",
+    "找不到来源照片。",
+    "来源照片缺失，请检查备份。",
+    "台账导入请求不正确。",
+    "这次文件导入已有保存回执。",
+    "目标样品已变化，请刷新后再上传。",
+    "本次文件导入尚无保存回执。",
+    "不支持的导出语言。",
+    "请在本地实验目录页面中使用桌面控件。",
+    "请选择数据目录。",
+    "当前已打开该数据目录。",
+    "目标数据目录正在被其他窗口使用。",
+    "目标数据目录数据库版本受限或已损坏，无法打开。",
+    "无法打开目标数据目录，请检查目录状态。",
+    "请选择有效的附件与打开方式。",
+    "该文件类型存在执行风险，无法直接打开，请下载后检查。",
+    "未找到 Lab Plot Toolbox。",
+    "未找到用于启动 Lab Plot Toolbox 的 Python 环境。",
+    "无法连接本地服务，请确认程序仍在运行。"
+  ];
+  for (const zh of expectedErrors) {
+    const translated = I18n.translateError(zh, "en");
+    assert.notEqual(translated, zh, `Missing English translation for: ${zh}`);
+    assert.equal(/[\u3400-\u9fff]/u.test(translated), false, `Untranslated CJK remaining in: ${translated}`);
+  }
+  assert.equal(I18n.translate("原始数值预览；未平滑、未归一化。", "en"), "Raw numeric preview; unsmoothed and unnormalized.");
+}
+console.log("Passed: bilingual error translations and pywebview prefix stripping.");

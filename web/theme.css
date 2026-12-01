@@ -1,0 +1,55 @@
+/* Experiment Data Catalog — Light & Dark Design Tokens
+ * Copyright (c) 2026 Experiment Data Catalog contributors.
+ * Released under the MIT License; see LICENSE.
+ */
+:root {
+  --radius: 0.875rem;
+  --background: #ffffff;
+  --foreground: #14171d;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --primary: #2568c5;
+  --secondary: #f2f4f7;
+  --muted: #f6f7f9;
+  --muted-foreground: #5e6673;
+  --accent: #ebf3fe;
+  --destructive: #d93829;
+  --success: #16835a;
+  --success-surface: #ebfaf3;
+  --warning: #c87b0a;
+  --warning-foreground: #1c1917;
+  --border: #e6e8ed;
+  --input: #dfe3ea;
+  --ring: #3b82f6;
+  --sidebar-foreground: #1b2028;
+  --sidebar-accent: #ebf3fe;
+  --sidebar-accent-foreground: #1d57ad;
+  --sidebar-border: #e7eaf0;
+  --table-header: #fafbfc;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #1c1e22;
+  --foreground: #f2f4f8;
+  --card: #24272d;
+  --popover: #282c33;
+  --primary: #3b82e6;
+  --secondary: #2e333b;
+  --muted: #2a2e36;
+  --muted-foreground: #aeb6c2;
+  --accent: rgba(59, 130, 230, 0.2);
+  --destructive: #f06558;
+  --success: #34b885;
+  --success-surface: rgba(52, 184, 133, 0.16);
+  --warning: #eba02d;
+  --warning-foreground: #18181b;
+  --border: rgba(255, 255, 255, 0.1);
+  --input: rgba(255, 255, 255, 0.16);
+  --ring: #4d8fec;
+  --sidebar-foreground: #eaedf3;
+  --sidebar-accent: rgba(59, 130, 230, 0.2);
+  --sidebar-accent-foreground: #cfe2fc;
+  --sidebar-border: rgba(255, 255, 255, 0.11);
+  --table-header: #22252b;
+}

@@ -20,7 +20,7 @@ import uuid
 import webbrowser
 import zipfile
 import zlib
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +45,11 @@ NUMERIC_CONDITIONS = {"temperature": (-273.15, 2500), "duration": (0, 100000)}
 EMPTY_RESULT = {"phases": [], "morphologies": [], "confirmation": "", "conclusion": "", "evidence_ids": []}
 RESULT_LIST_ERROR = "物相和形貌各最多 20 项，每项最多 80 个字符；证据附件最多 100 个。"
 MAX_FILE = 256 * 1024 * 1024
+MAX_TEXT_PREVIEW = 5 * 1024 * 1024
+MAX_PREVIEW_ROWS = 20000
+MAX_DOCUMENT_PREVIEW = 64 * 1024 * 1024
+INVALID_PREVIEW_COLUMNS = "请选择有效且不同的 X/Y 列。"
+MAX_EXPORT_BODY = 4 * 1024 * 1024
 MAX_FOLDER_FILES = 300
 IMPORT_ISSUES = {
     "sample": "缺少可匹配的样品编号",
@@ -77,6 +82,7 @@ COMPRESSED_SUFFIXES = {".zip", ".7z", ".rar", ".gz", ".tgz", ".bz2", ".xz", ".zs
                        ".gif", ".webp", ".heic", ".mp4", ".mov", ".avi", ".mkv", ".mp3", ".m4a", ".docx",
                        ".xlsx", ".pptx", ".opju", ".jdx", ".brml"}
 BACKUP_MARKER = "backup-info.json"
+BACKUP_APP = "experiment-data-catalog-backup"
 SESSION_FILE = ".catalog-session.json"
 PENDING_PURGE_PREFIX = "purge-file:"
 APP_ID = "experiment-data-catalog"
@@ -93,6 +99,7 @@ CATALOG_EDITOR_KEYS = {"notebook_prefixes", "precursor_aliases", "translations"}
 MAX_CATALOG_JSON = 512 * 1024 * 1024  # The translation maps can contain 32 million characters, even before JSON escaping.
 DB_HISTORY_KEEP = 30
 STALE_BACKUP_DAYS = 7
+DEFAULT_PROJECT_NAME = "默认项目"
 DEMO_PROJECT = "demo"
 DEMO_NAME = "示例项目"
 DEMO_RECORD_COUNT = 12
@@ -105,10 +112,21 @@ MAX_IMPORT_ROWS, MAX_IMPORT_COLUMNS = 2000, 100
 IMPORT_TTL = 30 * 60
 IMPORT_TABLE_LIMIT = "表格最多 2000 行、100 列，请拆分后再导入。"
 UNREADABLE_IMPORT = "无法读取这个文件，请另存为 UTF-8 CSV 或 .xlsx 后重试。"
+RECORD_PARSE_ERRORS_EN = {
+    IMPORT_TABLE_LIMIT: "Spreadsheets can have up to 2000 rows and 100 columns. Split the file and import again.",
+    UNREADABLE_IMPORT: "This file cannot be read. Save it as a UTF-8 CSV or .xlsx and try again.",
+}
 IMPORT_READ_ERRORS = (ValueError, LookupError, StopIteration, OverflowError, OSError, EOFError, csv.Error,
                       zipfile.BadZipFile, zlib.error, ElementTree.ParseError)
 EXPIRED_IMPORT = "导入文件已过期，请重新选择文件。"
 STALE_IMPORT = "数据已变化，请重新预览。"
+IMPORT_LABELS = {
+    "zh": {"sample_id": "样品编号", "experiment_no": "实验编号", "series": "实验系列",
+           "experiment_date": "实验日期", "notes": "备注"},
+    "en": {"sample_id": "Sample ID", "experiment_no": "Experiment number", "series": "Experiment series",
+           "experiment_date": "Experiment date", "notes": "Notes", "precursor": "Precursor",
+           "temperature": "Temperature", "duration": "Reaction / sampling time", "materials": "Solvents / ligands"},
+}
 IMPORT_TARGETS = {"sample_id", "experiment_no", "series", "experiment_date", "precursors",
                   "temperature", "duration", "solvents", "notes"}
 IMPORT_UNITS = {"temperature": "°C", "duration": "min"}
@@ -175,6 +193,12 @@ class DataDirLock:
                     pass
             self.handle.close()
             self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.release()
 
 
 def timestamp():
@@ -616,16 +640,23 @@ def read_record_table(rows):
     return columns, [(index, row + [""] * (width - len(row))) for index, row in data]
 
 
-def csv_record_rows(data):
+def decode_table_text(data):
     try:
         source = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         source = data.decode("gb18030")
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", source):
-        raise ValueError("Not a text CSV")
+        raise ValueError("Not a text table")
+    return source
+
+
+def csv_record_rows(data, *, preview=False):
+    source = decode_table_text(data)
     best, delimiter = (0, 0), ","
     for candidate in (",", ";", "\t"):
         reader = csv.reader(io.StringIO(source, newline=""), delimiter=candidate, strict=True)
+        if preview:
+            reader = (row for row in reader if any(cell.strip() for cell in row))
         try:
             widths = [len(row) for row in islice(reader, 50)]
         except csv.Error:
@@ -634,7 +665,104 @@ def csv_record_rows(data):
             score = (widths.count(widths[0]), widths[0])
             if score > best:
                 best, delimiter = score, candidate
-    return enumerate(csv.reader(io.StringIO(source, newline=""), delimiter=delimiter, strict=True))
+    return enumerate(csv.reader(io.StringIO(source, newline=""), delimiter=delimiter, strict=not preview))
+
+
+def preview_number(cell, invalid=math.nan):
+    try:
+        return float(cell)
+    except ValueError:
+        return invalid
+
+
+def spectrum_row(line, delimiter):
+    return next(csv.reader([line], delimiter=delimiter)) if delimiter else line.split()
+
+
+def spectrum_text_rows(source):
+    comments = ("#", "%", ";", "//", "[")
+    lines = (line.strip() for line in io.StringIO(source, newline=None) if line.strip())
+    previous, pending, fallback = "", None, None
+    for line in lines:
+        if line.startswith(comments):
+            previous = line
+            continue
+        if pending:
+            delimiter, header, first = pending
+            row = spectrum_row(line, delimiter)
+            if len(row) == len(first) and sum(preview_number(cell, None) is not None for cell in row) >= 2:
+                rows = [first, row]
+                for line in lines:
+                    if line.startswith(comments):
+                        continue
+                    row = spectrum_row(line, delimiter)
+                    if len(row) != len(first):
+                        break
+                    rows.append(row)
+                    if len(rows) > MAX_PREVIEW_ROWS:
+                        raise Problem("文本数据超过 20000 行，请下载查看。", 413)
+                return header, rows
+        pending = None
+        for delimiter in (",", ";", "\t", None):
+            row = spectrum_row(line, delimiter)
+            if sum(preview_number(cell, None) is not None for cell in row) >= 2:
+                heading = re.sub(r"^(?:[#%;]+|//)\s*", "", previous)
+                header = spectrum_row(heading, delimiter) if heading else []
+                is_header = len(header) == len(row) and all(cell.strip() and preview_number(cell, None) is None for cell in header)
+                pending = delimiter, header if is_header else None, row
+                if fallback is None:
+                    fallback = pending
+                break
+        previous = line
+    return (fallback[1], [fallback[2]]) if fallback else (None, [])
+
+
+def preview_table_columns(header, data_rows):
+    width = max(len(header or ()), max(map(len, data_rows), default=0))
+    numeric_columns = [index for index in range(width) if data_rows and
+                       all(index < len(row) and math.isfinite(preview_number(row[index])) for row in data_rows)]
+    return width, numeric_columns
+
+
+def text_file_preview(data, delimiter_table, x_col, y_col):
+    header = None
+    if delimiter_table:
+        rows = [row for _, row in islice((entry for entry in csv_record_rows(data, preview=True)
+                                         if any(cell.strip() for cell in entry[1])), MAX_PREVIEW_ROWS + 2)]
+        if rows and len(rows[0]) >= 2 and all(cell.strip() and preview_number(cell, None) is None for cell in rows[0][:2]):
+            header = rows[0]
+        data_rows = rows[1:] if header is not None else rows
+    else:
+        header, data_rows = spectrum_text_rows(decode_table_text(data))
+    width, numeric_columns = preview_table_columns(header, data_rows)
+    if delimiter_table and len(numeric_columns) < 2:
+        spec_header, spec_data = spectrum_text_rows(decode_table_text(data))
+        spec_width, spec_numeric = preview_table_columns(spec_header, spec_data)
+        if len(spec_numeric) >= 2:
+            header, data_rows, width, numeric_columns = spec_header, spec_data, spec_width, spec_numeric
+    if len(data_rows) > MAX_PREVIEW_ROWS:
+        raise Problem("文本数据超过 20000 行，请下载查看。", 413)
+    rows = [header, *data_rows] if header is not None else data_rows
+    names = [cell.strip().lstrip("#") for cell in header] if header is not None else []
+    columns = [(names[index] if index < len(names) else "") or str(index + 1) for index in range(width)]
+    x = 0 if x_col is None else x_col
+    y = 1 if y_col is None else y_col
+    selected = x_col is not None or y_col is not None
+    if selected and (type(x) is not int or type(y) is not int or not 0 <= x < width or not 0 <= y < width or x == y):
+        raise Problem(INVALID_PREVIEW_COLUMNS)
+    if not selected and len(numeric_columns) >= 2 and (x not in numeric_columns or y not in numeric_columns):
+        x, y = numeric_columns[:2]
+    points = [[float(row[x]), float(row[y])] for row in data_rows] if len(data_rows) > 1 and x in numeric_columns and y in numeric_columns else []
+    labels = [columns[x], columns[y]] if selected or (header is not None and all(len(row) >= 2 for row in rows)) else []
+    # Refinement tables can include a fitted background aligned to the observed intensity.
+    background_names = {"bkg", "ybkg", "y_bkg", "background", "ybackground"}
+    background_column = next((index for index, name in enumerate(names) if index >= 2 and name.strip().lower() in background_names), None)
+    background = [float(row[background_column]) for row in data_rows] if points and y == 1 and background_column in numeric_columns else []
+    visible = rows[:51]
+    return {"rows": [[cell[:1000] for cell in row[:20]] for row in visible],
+            "truncated": len(rows) > 51 or any(len(row) > 20 or any(len(cell) > 1000 for cell in row) for row in visible),
+            "points": points, "labels": labels, "background": background, "columns": columns,
+            "numeric_columns": numeric_columns, "x_column": x, "y_column": y}
 
 
 def xlsx_part(base, target):
@@ -736,10 +864,13 @@ def read_xlsx_record_table(data, requested_sheet):
         def part(name):
             nonlocal budget
             info = book.getinfo(name)
-            budget -= info.file_size
-            if budget < 0 or info.flag_bits & 1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            if info.file_size > budget or info.flag_bits & 1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 raise ValueError("Unsupported workbook XML part")
-            xml = book.read(info)
+            with book.open(info) as stream:
+                xml = stream.read(budget + 1)
+            if len(xml) > budget:
+                raise ValueError("Unsupported workbook XML part")
+            budget -= len(xml)
             if b"<!DOCTYPE" in xml.replace(b"\0", b""):
                 raise ValueError("Workbook XML cannot contain a DTD")
             return ElementTree.fromstring(xml)
@@ -781,8 +912,16 @@ def read_xlsx_record_table(data, requested_sheet):
     return list(sheets), selected, columns, rows
 
 
-def record_import_mapping(payload, width):
-    invalid = Problem("导入字段映射格式不正确。")
+def record_import_language(payload):
+    lang = payload.get("lang", "zh") if isinstance(payload, dict) else "zh"
+    if lang not in ("zh", "en"):
+        raise Problem("Choose an import language (zh or en).")
+    return lang
+
+
+def record_import_mapping(payload, width, *, english=False):
+    invalid = Problem("Invalid import field mapping." if english else "导入字段映射格式不正确。")
+    sample_required = "Map one column to Sample ID." if english else "请把一列导入到“样品编号”。"
     if not isinstance(payload, dict):
         raise invalid
     mapping, seen = {}, set()
@@ -795,17 +934,22 @@ def record_import_mapping(payload, width):
         if target.startswith("extra:"):
             if any(0xd800 <= ord(char) <= 0xdfff for char in target):
                 raise invalid
-            target = "extra:" + validate_extra_condition({"name": target[6:]})["name"]
+            try:
+                target = "extra:" + validate_extra_condition({"name": target[6:]})["name"]
+            except Problem as exc:
+                if english:
+                    raise invalid from exc
+                raise
         elif target not in IMPORT_TARGETS and not re.fullmatch(r"template:[0-9]{1,2}", target):
             raise invalid
         if target.casefold() in seen:
             if target == "sample_id":
-                raise Problem("请把一列导入到“样品编号”。")
-            raise Problem("每个字段只能对应一列，请检查重复的选择。")
+                raise Problem(sample_required)
+            raise Problem("Map each field to only one column." if english else "每个字段只能对应一列，请检查重复的选择。")
         seen.add(target.casefold())
         mapping[int(column)] = target
     if "sample_id" not in seen:
-        raise Problem("请把一列导入到“样品编号”。")
+        raise Problem(sample_required)
     return sorted(mapping.items())
 
 
@@ -820,7 +964,25 @@ def import_number(text, unit):
     return value if value is not None and math.isfinite(value) else None
 
 
-def record_import_values(row, cells, mapping, template, labels):
+def import_validation_message(target, field, text):
+    if field:
+        return {"number": "Enter a finite number.", "text": "Enter a valid value up to 250 characters long.",
+                "single": "Choose an option from the template.", "multi": "Choose distinct options from the template."}[field["type"]]
+    if target.startswith("extra:"):
+        return "Use a value up to 250 characters long."
+    if target in IMPORT_UNITS:
+        lower, upper = NUMERIC_CONDITIONS[target]
+        return f"Enter a finite number between {lower} and {upper}, or leave it blank."
+    if target in ("precursors", "solvents"):
+        return "Use up to 20 entries, each up to 250 characters long."
+    if target == "experiment_date":
+        return "Enter a valid date in YYYY-MM-DD format."
+    if target == "sample_id" and not text:
+        return "Enter a sample ID."
+    return f"Enter a valid value up to {TEXT_LIMITS[target]} characters long."
+
+
+def record_import_values(row, cells, mapping, template, labels, *, english=False):
     values, extra, template_values, errors = {}, [], {}, []
     sample, extra_count = "", 0
     for column, target in mapping:
@@ -838,7 +1000,7 @@ def record_import_values(row, cells, mapping, template, labels):
         if unit is not None:
             value = import_number(text, unit)
             if value is None:
-                errors.append(f"第 {row} 行 {label} 不是有效的数值。")
+                errors.append(f"Row {row}: {label} is not a valid number." if english else f"第 {row} 行 {label} 不是有效的数值。")
                 continue
         try:
             if field:
@@ -864,9 +1026,10 @@ def record_import_values(row, cells, mapping, template, labels):
                     raise Problem("请填写样品编号。")
                 values[target] = value
         except Problem as exc:
-            errors.append(f"第 {row} 行 {label}：{exc}")
+            errors.append(f"Row {row}: {label}: {import_validation_message(target, field, text)}" if english
+                          else f"第 {row} 行 {label}：{exc}")
     if extra_count > 30:
-        errors.append(f"第 {row} 行 自定义条件：自定义条件最多 30 项。")
+        errors.append(f"Row {row}: Use up to 30 custom conditions." if english else f"第 {row} 行 自定义条件：自定义条件最多 30 项。")
     if extra:
         values["extra_conditions"] = extra
     if template_values:
@@ -1048,12 +1211,14 @@ class Store:
         self.file_copy_lock = threading.Lock()
         self.backup_state_lock = threading.Lock()
         self.backup_progress = {"state": "idle"}
+        self.backup_worker = None
         self._catalog_data = {}
         self._catalog_revision = None
         self._catalog_error = {}
         self.record_uploads = {}
         self.check_schema_version()
         with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL").fetchone()
             version = db.execute("PRAGMA user_version").fetchone()[0]
             new_categories = not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='categories'").fetchone()
             experiment_schema = """CREATE TABLE IF NOT EXISTS experiments (
@@ -1075,8 +1240,9 @@ class Store:
                     field TEXT NOT NULL CHECK(field IN ('precursor', 'solvent', 'ligand', 'temperature', 'duration')),
                     name TEXT NOT NULL, PRIMARY KEY(field, name)
                 );
-                INSERT OR IGNORE INTO projects VALUES ('default', '默认项目');
             """)
+            self.ensure_default_project(db)
+            db.commit()
             if "'temperature'" not in db.execute("SELECT sql FROM sqlite_master WHERE name='condition_options'").fetchone()["sql"]:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("ALTER TABLE condition_options RENAME TO condition_options_v1")
@@ -1187,6 +1353,9 @@ class Store:
                 id TEXT PRIMARY KEY, file_id TEXT NOT NULL, record_id TEXT NOT NULL, action TEXT NOT NULL,
                 before TEXT, after TEXT, created_at TEXT NOT NULL
             )""")
+            db.execute("CREATE INDEX IF NOT EXISTS files_kind ON files(kind)")
+            db.execute("CREATE INDEX IF NOT EXISTS review_items_record ON review_items(record_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS file_events_record ON file_events(record_id)")
             review_columns = {row["name"] for row in db.execute("PRAGMA table_info(review_items)")}
             if "automatic" not in review_columns:
                 db.execute("ALTER TABLE review_items ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0 CHECK(automatic IN (0,1))")
@@ -1232,11 +1401,9 @@ class Store:
                 folder = self.data / "migration-backups"
                 folder.mkdir(exist_ok=True)
                 stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                target = sqlite3.connect(folder / f"experiments-schema{version}-{stamp}.sqlite3")
-                try:
+                with closing(sqlite3.connect(folder / f"experiments-schema{version}-{stamp}.sqlite3")) as target:
                     source.backup(target)
-                finally:
-                    target.close()
+                    target.execute("PRAGMA journal_mode=DELETE").fetchone()
         finally:
             source.close()
 
@@ -1507,64 +1674,135 @@ class Store:
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.db, timeout=15)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
         try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=NORMAL")
             with db:
                 yield db
         finally:
             db.close()
 
-    def list(self):
+    def list(self, ids=None, project_id=None, *, db=None, template_versions=None):
         # shortcut: load the local notebook in one request; add pagination for tens of thousands of records.
-        with self.connect() as db:
-            db.execute("BEGIN")
-            records = [dict(row) for row in db.execute(
-                "SELECT experiments.*, projects.name AS project_name FROM experiments JOIN projects ON projects.id=project_id "
-                "ORDER BY updated_at DESC, sample_id COLLATE NOCASE")]
-            attachments = {}
-            for row in db.execute("SELECT * FROM files WHERE deleted_at IS NULL ORDER BY created_at, name"):
-                attachments.setdefault(row["experiment_id"], []).append({key: row[key] for key in FILE_FIELDS})
+        params = tuple(dict.fromkeys(ids)) if ids is not None else ()
+        if ids is not None and not params:
+            return []
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            selection = ""
+            large_selection = len(params) > 500
+            try:
+                if large_selection:
+                    # Keep large exports below the bind-variable limit of older SQLite releases.
+                    connection.execute("CREATE TEMP TABLE IF NOT EXISTS selected_records (id TEXT PRIMARY KEY) WITHOUT ROWID")
+                    connection.execute("DELETE FROM temp.selected_records")
+                    connection.executemany("INSERT INTO temp.selected_records VALUES (?)", ((key,) for key in params))
+                    selection, params = " IN (SELECT id FROM temp.selected_records)", ()
+                elif params:
+                    selection = " IN (" + ",".join("?" for _ in params) + ")"
+                filters = ["experiments.id" + selection] if selection else []
+                file_filter = " AND experiment_id" + selection if selection else ""
+                if project_id is not None:
+                    filters.append("experiments.project_id=?")
+                    params += (project_id,)
+                    file_filter = " AND experiment_id IN (SELECT id FROM experiments WHERE " + " AND ".join(filters) + ")"
+                experiment_filter = " WHERE " + " AND ".join(filters) if filters else ""
+                records = [dict(row) for row in connection.execute(
+                    "SELECT experiments.*, projects.name AS project_name FROM experiments JOIN projects ON projects.id=project_id"
+                    + experiment_filter + " ORDER BY updated_at DESC, sample_id COLLATE NOCASE, experiments.rowid", params)]
+                attachments = {}
+                for row in connection.execute("SELECT * FROM files WHERE deleted_at IS NULL" + file_filter
+                                              + " ORDER BY created_at, name, experiment_id, kind", params):
+                    attachments.setdefault(row["experiment_id"], []).append({key: row[key] for key in FILE_FIELDS})
+            finally:
+                if large_selection:
+                    connection.execute("DROP TABLE IF EXISTS temp.selected_records")
+            if template_versions is None and ids is None and project_id is None:
+                template_versions = self.template_versions(connection)
             templates = {}
-            for row in db.execute("SELECT * FROM template_versions ORDER BY revision"):
-                template = {**json.loads(row["definition"]), "revision": row["revision"]}
-                templates[row["project_id"], row["revision"]] = template
-        for record in records:
-            record["experiment_no"] = record["experiment_no"] or experiment_number(record["sample_id"])
-            record["extra_conditions"] = json.loads(record["extra_conditions"])
-            if record["precursors"] is not None:
-                record["precursors"] = record_precursors(record)
-            else:
-                del record["precursors"]
-            record["solvents"] = json.loads(record["solvents"]) if record["solvents"] is not None else ([record["solvent"]] if record["solvent"] else [])
-            record["material_amounts"] = json.loads(record["material_amounts"])
-            record["files"] = attachments.get(record["id"], [])
-            active_ids = {file["id"] for file in record["files"]}
-            result = validate_result_summary(json.loads(record["result_summary"]))
-            result["evidence_ids"] = [file_id for file_id in result["evidence_ids"] if file_id in active_ids]
-            record["result_summary"] = result
-            record["archived"] = bool(record["archived"])
-            details = json.loads(record.pop("lab_data"))
-            if details:
-                record["lab_data"] = details
-            template = templates.get((record["project_id"], details.get("template_revision")))
-            if template and not is_dataset(record):
-                record["template"] = template
+            for record in records:
+                record["experiment_no"] = record["experiment_no"] or experiment_number(record["sample_id"])
+                record["extra_conditions"] = json.loads(record["extra_conditions"])
+                if record["precursors"] is not None:
+                    record["precursors"] = record_precursors(record)
+                else:
+                    del record["precursors"]
+                record["solvents"] = json.loads(record["solvents"]) if record["solvents"] is not None else ([record["solvent"]] if record["solvent"] else [])
+                record["material_amounts"] = json.loads(record["material_amounts"])
+                record["files"] = attachments.get(record["id"], [])
+                active_ids = {file["id"] for file in record["files"]}
+                result = validate_result_summary(json.loads(record["result_summary"]))
+                result["evidence_ids"] = [file_id for file_id in result["evidence_ids"] if file_id in active_ids]
+                record["result_summary"] = result
+                record["archived"] = bool(record["archived"])
+                details = json.loads(record.pop("lab_data"))
+                if details:
+                    record["lab_data"] = details
+                record_project, revision = record["project_id"], details.get("template_revision")
+                if type(revision) is int and revision > 0 and not is_dataset(record):
+                    if template_versions is None:
+                        key = (record_project, revision)
+                        if key not in templates:
+                            templates[key] = self.project_template(connection, record_project, revision)
+                        template = templates[key]
+                    else:
+                        template = template_versions.get(record_project, {}).get(str(revision))
+                    if template:
+                        record["template"] = template
         return records
 
-    def catalog(self):
-        with self.connect() as db:
-            return {"projects": [dict(row) for row in db.execute("SELECT * FROM projects ORDER BY rowid")],
-                    "kinds": [row["name"] for row in db.execute("SELECT name FROM categories ORDER BY rowid")],
-                    "templates": {row["project_id"]: {**json.loads(row["definition"]), "revision": row["revision"]}
-                                  for row in db.execute("SELECT * FROM template_versions ORDER BY revision")},
-                    "condition_options": {field: [row["name"] for row in db.execute("SELECT name FROM condition_options WHERE field=? AND hidden=0 ORDER BY name", (field,))] for field in CONDITION_FIELDS}}
+    @staticmethod
+    def template_versions(db):
+        versions = {}
+        for row in db.execute("SELECT * FROM template_versions ORDER BY revision, rowid"):
+            revision = row["revision"]
+            versions.setdefault(row["project_id"], {})[str(revision)] = {**json.loads(row["definition"]), "revision": revision}
+        return versions
 
-    def shared_group(self, db, project_id, number):
+    def condition_options(self, db=None):
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            return {field: [row["name"] for row in connection.execute(
+                "SELECT name FROM condition_options WHERE field=? AND hidden=0 ORDER BY name", (field,))]
+                    for field in CONDITION_FIELDS}
+
+    def catalog(self, *, db=None, template_versions=None):
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            if template_versions is None:
+                template_versions = self.template_versions(connection)
+            return {"projects": [dict(row) for row in connection.execute("SELECT * FROM projects ORDER BY rowid")],
+                    "kinds": [row["name"] for row in connection.execute("SELECT name FROM categories ORDER BY rowid")],
+                    "templates": {project: next(reversed(versions.values())) for project, versions in template_versions.items()},
+                    "condition_options": self.condition_options(connection)}
+
+    def experiments_etag(self, db, instance, backup, onboarding, demo_project_id):
+        context = (instance, self._catalog_revision, self._catalog_error, sorted(self.grouping_prefixes),
+                   backup, onboarding, demo_project_id)
+        digest = hashlib.sha256(json.dumps(context, sort_keys=True).encode("utf-8"))
+        # Record changes bump their revisions. File events also cover mutations to the trash.
+        for query in ("SELECT id, revision, updated_at FROM experiments ORDER BY id",
+                      "SELECT count(*), count(deleted_at) FROM files",
+                      "SELECT rowid, id FROM file_events ORDER BY rowid DESC LIMIT 1",
+                      "SELECT id, name FROM projects ORDER BY rowid",
+                      "SELECT name FROM categories ORDER BY rowid",
+                      "SELECT field, name FROM condition_options WHERE hidden=0 ORDER BY field, name",
+                      "SELECT project_id, revision, definition FROM template_versions ORDER BY revision, rowid",
+                      "SELECT project_id, revision, settings FROM project_settings ORDER BY project_id"):
+            for row in db.execute(query):
+                digest.update(json.dumps(tuple(row), ensure_ascii=False).encode("utf-8"))
+            digest.update(b"\n")
+        return '"' + digest.hexdigest() + '"'
+
+    def group_records(self, db, project_id, number, columns="*"):
         prefixes = self.grouping_prefixes
         key = experiment_key(number, prefixes)
-        members = [row for row in db.execute("SELECT * FROM experiments WHERE project_id=? AND archived=0 ORDER BY id", (project_id,))
-                   if record_experiment_key(row, prefixes) == key and not is_dataset(row)]
+        return [row for row in db.execute(f"SELECT {columns} FROM experiments WHERE project_id=? AND archived=0 ORDER BY id", (project_id,))
+                if record_experiment_key(row, prefixes) == key and not is_dataset(row)]
+
+    def shared_group(self, db, project_id, number):
+        key = experiment_key(number, self.grouping_prefixes)
+        members = self.group_records(db, project_id, number)
         state = self.read_shared_defaults(db, project_id, key)
         conditions, _ = effective_shared_conditions(members, state)
         snapshot = [project_id, key, state, [(row["id"], row["revision"]) for row in members]]
@@ -1960,6 +2198,8 @@ class Store:
                                 self.move_shared_override(db, current, {**current, **changed})
                             db.execute("UPDATE experiments SET " + ",".join(key + "=?" for key in changed) + ",revision=revision+1,updated_at=? WHERE id=?",
                                        (*changed.values(), now, current["id"]))
+                            if "project_id" in changed:
+                                self.move_record_reviews(db, current["id"], changed["project_id"])
                     undo_id = self.log_history(db, {current["id"]: current for current, _ in updates}, "undo")
                     db.executemany("UPDATE history_entries SET reverted_by=? WHERE batch_id=? AND record_id=?", ((undo_id, batch_id, record_id) for record_id in ids))
                     if batch["review_id"]:
@@ -1969,7 +2209,7 @@ class Store:
             raise Problem("恢复原编号会产生重复，未撤销任何记录。", 409)
         result = {"preview": preview, "rows": rows, "updated": len(rows), "revisions": [{"id": row["id"], "revision": row["revision"]} for row in rows]}
         if not preview:
-            result.update(records=[record for record in self.list() if record["id"] in ids], condition_options=self.catalog()["condition_options"])
+            result.update(records=self.list(ids=ids), condition_options=self.condition_options())
         return result
 
     def freeze_legacy_review_coverage(self, db):
@@ -2007,14 +2247,25 @@ class Store:
             db.execute("UPDATE review_items SET missing=?, coverage=? WHERE id=?",
                        (json.dumps(names or [], ensure_ascii=False), json.dumps(coverage, ensure_ascii=False), review["id"]))
 
-    def review_list(self, *, include_coverage=False):
+    def review_list(self, *, include_coverage=False, record_id=None):
         with self.lock, self.connect() as db:
-            records = self.list()
-            settings = self.project_settings_map(db, {})
+            try:
+                with os.scandir(self.files) as entries:
+                    existing_files = {entry.name for entry in entries if entry.is_file()}
+            except (FileNotFoundError, NotADirectoryError):
+                existing_files = set()
+            db.execute("BEGIN")
+            records = self.list(ids=(record_id,) if record_id is not None else None, db=db)
+            if record_id is None:
+                settings = self.project_settings_map(db, {})
+                where, params = "", ()
+            else:
+                settings = {row["project_id"]: self.project_settings(db, row["project_id"]) for row in records}
+                where, params = " WHERE record_id=?", (record_id,)
             sources = {}
-            for row in db.execute("SELECT r.*,s.name FROM record_sources r JOIN review_sources s ON s.id=r.source_id"):
+            for row in db.execute("SELECT r.*,s.name FROM record_sources r JOIN review_sources s ON s.id=r.source_id" + where, params):
                 sources.setdefault(row["record_id"], []).append({"label": row["name"] + " · p. " + row["page"], "source_id": row["source_id"], "value": row["caption"]})
-            items = [dict(row) for row in db.execute("SELECT * FROM review_items ORDER BY created_at, rowid")]
+            items = [dict(row) for row in db.execute("SELECT * FROM review_items" + where + " ORDER BY created_at, rowid", params)]
         by_id = {row["id"]: row for row in records}
         stored_keys, closed_conditions = {}, {}
         for item in items:
@@ -2080,7 +2331,9 @@ class Store:
                     items.append({**base, "id": issue_id + ":" + field, "field": field,
                                   "kind": "missing_conditions", "title": f"缺少关键字段：{info['label']}", "missing": [info["label"]],
                                   "coverage": [field], "fingerprint_missing": [info["label"].lower()]})
-            usable = [file for file in record["files"] if not any(marker in file["name"] for marker in ("-empty-only.zip", "-missing.json")) and file["size"] > 0 and (self.files / file["id"]).is_file()]
+            usable = any(file["id"] in existing_files and file["size"] > 0
+                         and not any(marker in file["name"] for marker in ("-empty-only.zip", "-missing.json"))
+                         for file in record["files"])
             if not usable:
                 items.append({**base, "id": "data-" + record["id"], "kind": "missing_data", "title": "数据附件待补充", "missing": []})
         persistent = {item["id"]: item for item in items if not item["generated"]}
@@ -2100,7 +2353,7 @@ class Store:
                         if old and old["project_id"] == item["project_id"] and old["status"] == "pending":
                             existing = {old_id}
                 else:
-                    relevant = [(file["id"], file["size"], (self.files / file["id"]).is_file())
+                    relevant = [(file["id"], file["size"], file["id"] in existing_files)
                                 for file in by_id[item["record_id"]]["files"]]
                     existing = set()
                 fingerprint = review_fingerprint(item["id"], relevant)
@@ -2174,7 +2427,8 @@ class Store:
                 raise Problem("待核对项已变化，请刷新后再处理。", 409)
             shown = None
             if review["automatic"] and review["kind"] == "missing_conditions":
-                shown = next((item for item in self.review_list(include_coverage=True)["items"] if item["id"] == review_id), None)
+                shown = next((item for item in self.review_list(include_coverage=True, record_id=review["record_id"])["items"]
+                              if item["id"] == review_id), None)
                 if shown is None or payload.get("missing") != shown["missing"]:
                     raise Problem("待核对项已变化，请刷新后再处理。", 409)
             record_id = review["record_id"]
@@ -2244,7 +2498,7 @@ class Store:
                 if values:
                     self.log_history(db, {current["id"]: current}, "review", review_id=review_id, review_revision=review["revision"] + 1)
         if not preview:
-            result.update(records=[record for record in self.list() if current and record["id"] == current["id"]], condition_options=self.catalog()["condition_options"])
+            result.update(records=self.list(ids=(current["id"],)) if current else [], condition_options=self.condition_options())
         return result
 
     def review_source(self, source_id):
@@ -2298,6 +2552,42 @@ class Store:
             self.check_project_name(db, name, project_id)
             db.execute("UPDATE projects SET name=? WHERE id=?", (name, project_id))
         return {"project": {"id": project_id, "name": name}}
+
+    @staticmethod
+    def ensure_default_project(db):
+        db.execute("INSERT INTO projects SELECT 'default', ? WHERE NOT EXISTS (SELECT 1 FROM projects)",
+                   (DEFAULT_PROJECT_NAME,))
+
+    @staticmethod
+    def move_record_reviews(db, record_id, project_id):
+        db.execute("UPDATE review_items SET project_id=?, coverage='[]' WHERE record_id=?", (project_id, record_id))
+
+    @staticmethod
+    def repair_project_reviews(db, project_id):
+        db.execute("""UPDATE review_items SET coverage='[]', project_id=(
+                          SELECT project_id FROM experiments WHERE id=review_items.record_id)
+                      WHERE project_id=? AND EXISTS (
+                          SELECT 1 FROM experiments WHERE id=review_items.record_id AND project_id<>?)""",
+                   (project_id, project_id))
+
+    def delete_project(self, project_id):
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise Problem("找不到该项目。", 404)
+            demo_id = self.setting(db, "demo_project_id")
+            if project_id == demo_id:
+                raise Problem("请使用移除示例项目的操作。", 409)
+            if db.execute("SELECT count(*) FROM projects WHERE id <> COALESCE(?, '')", (demo_id,)).fetchone()[0] <= 1:
+                raise Problem("至少需要保留一个项目。", 409)
+            self.repair_project_reviews(db, project_id)
+            if (db.execute("SELECT 1 FROM experiments WHERE project_id=? LIMIT 1", (project_id,)).fetchone()
+                    or db.execute("SELECT 1 FROM review_items WHERE project_id=? LIMIT 1", (project_id,)).fetchone()):
+                raise Problem("项目仍有样品或待核对项，无法删除。", 409)
+            for table in ("template_versions", "project_settings", "experiment_defaults"):
+                db.execute(f"DELETE FROM {table} WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        return {"deleted": project_id}
 
     def create_demo(self):
         files, records = [], {}
@@ -2457,12 +2747,11 @@ class Store:
                 count = db.execute(f"DELETE FROM experiments WHERE id IN ({record_slots})", record_ids).rowcount
                 self.clear_deleted_demo_links(db, records, files)
                 if not project_kept:
-                    db.execute("""UPDATE review_items SET coverage='[]', project_id=(
-                                      SELECT project_id FROM experiments WHERE id=review_items.record_id)
-                                  WHERE project_id=?""", (project_id,))
+                    self.repair_project_reviews(db, project_id)
                     for table in ("template_versions", "project_settings", "experiment_defaults"):
                         db.execute(f"DELETE FROM {table} WHERE project_id=?", (project_id,))
                     db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+                    self.ensure_default_project(db)
                 if self.setting(db, "demo_number") is None:
                     # Preserve the id of a demo created before the counter was added.
                     demo_number = 1 if project_id == DEMO_PROJECT else int(project_id.removeprefix(f"{DEMO_PROJECT}-"))
@@ -2479,7 +2768,8 @@ class Store:
         self.record_uploads = {key: entry for key, entry in self.record_uploads.items() if entry[0] > now}
         return now
 
-    def parse_record_upload(self, name, sheet, data):
+    def parse_record_upload(self, name, sheet, data, *, lang="zh"):
+        english = record_import_language({"lang": lang}) == "en"
         if len(data) > MAX_RECORD_UPLOAD:
             raise Problem("请求过大或长度无效。", 413)
         extension = Path(name).suffix.lower()
@@ -2493,8 +2783,12 @@ class Store:
                 sheets, selected, columns, rows = read_xlsx_record_table(data, sheet)
             else:
                 raise ValueError("Unsupported spreadsheet type")
+        except Problem as exc:
+            if english and str(exc) in RECORD_PARSE_ERRORS_EN:
+                raise Problem(RECORD_PARSE_ERRORS_EN[str(exc)], exc.status, **exc.details) from exc
+            raise
         except IMPORT_READ_ERRORS as exc:
-            raise Problem(UNREADABLE_IMPORT) from exc
+            raise Problem(RECORD_PARSE_ERRORS_EN[UNREADABLE_IMPORT] if english else UNREADABLE_IMPORT) from exc
         upload_id = uuid.uuid4().hex
         with self.lock:
             expires = self.expire_record_uploads() + IMPORT_TTL
@@ -2505,43 +2799,47 @@ class Store:
     def import_records(self, payload, *, commit=False):
         if not isinstance(payload, dict):
             raise Problem("台账导入请求不正确。")
+        lang = record_import_language(payload)
+        english = lang == "en"
+        stale = "The data changed. Preview the import again." if english else STALE_IMPORT
+        invalid_project = "Choose a valid project." if english else "请选择有效的实验项目。"
         upload_id, project_id, existing = (payload.get(key) for key in ("upload_id", "project_id", "existing"))
         with self.lock, self.connect() as db:
             self.expire_record_uploads()
             if not isinstance(upload_id, str) or upload_id not in self.record_uploads:
-                raise Problem(EXPIRED_IMPORT, 404)
+                raise Problem("The import file expired. Select the file again." if english else EXPIRED_IMPORT, 404)
             _, columns, table = self.record_uploads[upload_id]
-            mapping = record_import_mapping(payload.get("mapping"), len(columns))
+            mapping = record_import_mapping(payload.get("mapping"), len(columns), english=english)
             if existing not in ("skip", "fail"):
-                raise Problem("请选择如何处理已存在的样品编号。")
+                raise Problem("Choose how to handle existing sample IDs." if english else "请选择如何处理已存在的样品编号。")
             if not valid_settings_text(project_id, 120) or not project_id:
-                raise Problem("请选择有效的实验项目。")
+                raise Problem(invalid_project)
             self.local_catalog()
             db.execute("BEGIN IMMEDIATE" if commit else "BEGIN")
             if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 if commit:
-                    raise Problem(STALE_IMPORT, 409)
-                raise Problem("请选择有效的实验项目。")
+                    raise Problem(stale, 409)
+                raise Problem(invalid_project)
             settings = self.project_settings(db, project_id)
             template = self.project_template(db, project_id)
             fields = {"template:" + field["key"]: field for field in template["fields"]} if template else {}
             targets = {target for _, target in mapping}
             if any(target.startswith("template:") and target not in fields for target in targets):
                 if commit:
-                    raise Problem(STALE_IMPORT, 409)
-                raise Problem("字段与所选模板版本不匹配。")
-            labels = {"sample_id": "样品编号", "experiment_no": "实验编号", "series": "实验系列",
-                      "experiment_date": "实验日期", "notes": "备注"}
+                    raise Problem(stale, 409)
+                raise Problem("The mapped fields do not match this template version." if english else "字段与所选模板版本不匹配。")
+            labels = IMPORT_LABELS[lang].copy()
             disabled = set()
             for field, (label, builtin_columns) in PROJECT_BUILTINS.items():
                 entry = settings["settings"]["builtin"][field]
-                label = entry["label"]["zh"] or label
+                label = entry["label"][lang] or labels.get(field, label)
                 labels.update(dict.fromkeys(builtin_columns, label))
                 if not entry["enabled"]:
                     if targets.intersection(builtin_columns):
                         if commit:
-                            raise Problem(STALE_IMPORT, 409)
-                        raise Problem(f"项目已关闭字段 {label}，不能导入到该字段。")
+                            raise Problem(stale, 409)
+                        raise Problem(f"The project has disabled {label}. It cannot be imported." if english
+                                      else f"项目已关闭字段 {label}，不能导入到该字段。")
                     disabled.update(builtin_columns)
             ignored = {field for field, keys in SHARED_INPUTS.items() if disabled.intersection(keys)}
             rows, counts, prepared, members = [], dict.fromkeys(("create", "skip", "error"), 0), [], {}
@@ -2549,16 +2847,18 @@ class Store:
             existing_samples = {record["sample_id"].translate(SQLITE_NOCASE): record["id"] for record in records}
             seen, duplicates = set(), []
             for number, cells in table:
-                sample, values, errors = record_import_values(number, cells, mapping, fields, labels)
+                sample, values, errors = record_import_values(number, cells, mapping, fields, labels, english=english)
                 key = values.get("sample_id", "").translate(SQLITE_NOCASE)
                 duplicate = existing_samples.get(key)
                 repeated = key in seen
                 if duplicate:
                     duplicates.append((number, duplicate))
                 if repeated:
-                    errors.append(f"第 {number} 行 {labels['sample_id']}：同一文件中样品编号重复。")
+                    errors.append(f"Row {number}: {labels['sample_id']} is repeated in this file." if english
+                                  else f"第 {number} 行 {labels['sample_id']}：同一文件中样品编号重复。")
                 if duplicate and existing == "fail":
-                    errors.append(f"第 {number} 行 {labels['sample_id']}：{DUPLICATE_SAMPLE}")
+                    errors.append(f"Row {number}: {labels['sample_id']} already exists in this project (including archived records)."
+                                  if english else f"第 {number} 行 {labels['sample_id']}：{DUPLICATE_SAMPLE}")
                 elif duplicate and not repeated:
                     errors = []
                 action = "error" if errors else ("skip" if duplicate else "create")
@@ -2597,9 +2897,10 @@ class Store:
                         duplicates, shared_snapshot]
             token = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()
             if commit and payload.get("token") != token:
-                raise Problem(STALE_IMPORT, 409)
+                raise Problem(stale, 409)
             if commit and counts["error"]:
-                raise Problem(f"还有 {counts['error']} 行有错误，请修正后再导入。")
+                raise Problem(f"Fix errors in {counts['error']} rows before importing." if english
+                              else f"还有 {counts['error']} 行有错误，请修正后再导入。")
             created, now = {}, timestamp()
             for values, clean, group in prepared:
                 if group is not None:
@@ -2667,71 +2968,38 @@ class Store:
         except sqlite3.IntegrityError:
             raise Problem("目标类别存在同一样品的同名附件，未作任何更改。请选择其他类别。", 409)
 
-    def preview(self, file_id):
+    def preview(self, file_id, x_col=None, y_col=None):
         path, name = self.file(file_id)
         suffix = Path(name).suffix.lower()
-        if suffix == ".csv":
-            if path.stat().st_size > 5 * 1024 * 1024:
-                raise Problem("CSV 预览上限为 5 MB，请下载查看。", 413)
+        if suffix in (".csv", ".tsv", ".txt", ".xy", ".asc"):
+            with path.open("rb") as stream:
+                if os.fstat(stream.fileno()).st_size > MAX_TEXT_PREVIEW:
+                    raise Problem("文本数据预览上限为 5 MB，请下载查看。", 413)
+                data = stream.read(MAX_TEXT_PREVIEW + 1)
+            if len(data) > MAX_TEXT_PREVIEW:
+                raise Problem("文本数据预览上限为 5 MB，请下载查看。", 413)
             try:
-                rows = []
-                with path.open(encoding="utf-8-sig", newline="") as stream:
-                    for row in csv.reader(stream):
-                        if any(cell.strip() for cell in row):
-                            rows.append(row)
-                        if len(rows) > 20000:
-                            raise Problem("CSV 超过 20000 行，请下载查看。", 413)
-            except (UnicodeError, csv.Error):
-                raise Problem("暂时无法预览此 CSV 编码或格式，请下载查看。")
-            points, labels = [], []
-            # shortcut: plot the first two CSV columns; add column selection when other axes are needed.
-            if rows and all(len(row) >= 2 for row in rows):
-                for index, row in enumerate(rows):
-                    point = []
-                    for cell in row[:2]:
-                        try:
-                            point.append(float(cell))
-                        except ValueError:
-                            pass
-                    if index == 0 and not point and all(cell.strip() for cell in row[:2]):
-                        labels = [cell.strip().lstrip("#") for cell in row[:2]]
-                    elif len(point) == 2 and all(math.isfinite(value) for value in point):
-                        points.append(point)
-                    else:
-                        points = []
-                        break
-            # Refinement exports (twotheta, yobs, ycal, bkg, diff) already contain the fitted background:
-            # return it aligned with points so the preview can plot yobs - bkg directly.
-            background = []
-            if labels and len(points) > 1:
-                names = [cell.strip().lstrip("#").strip().lower() for cell in rows[0]]
-                column = next((index for index, name in enumerate(names) if index >= 2 and name in {"bkg", "ybkg", "y_bkg", "background", "ybackground"}), None)
-                if column is not None:
-                    for row in rows[1:]:
-                        try:
-                            value = float(row[column])
-                        except (IndexError, ValueError):
-                            background = []
-                            break
-                        if not math.isfinite(value):
-                            background = []
-                            break
-                        background.append(value)
-                    if len(background) != len(points):
-                        background = []
-            return {"rows": [[cell[:1000] for cell in row[:20]] for row in rows[:51]],
-                    "truncated": len(rows) > 51 or any(len(row) > 20 or any(len(cell) > 1000 for cell in row) for row in rows[:51]),
-                    "points": points if len(points) > 1 else [], "labels": labels, "background": background}
+                return text_file_preview(data, suffix in (".csv", ".tsv"), x_col, y_col)
+            except (ValueError, csv.Error) as exc:
+                raise Problem("暂时无法预览此文本数据的编码或格式，请下载查看。") from exc
         with path.open("rb") as stream:
             magic = stream.read(12)
+            size = os.fstat(stream.fileno()).st_size
+        tiff = magic.startswith((b"II*\x00", b"MM\x00*"))
         image_types = {".png": ("image/png", magic.startswith(b"\x89PNG\r\n\x1a\n")),
                        ".jpg": ("image/jpeg", magic.startswith(b"\xff\xd8\xff")),
                        ".jpeg": ("image/jpeg", magic.startswith(b"\xff\xd8\xff")),
                        ".gif": ("image/gif", magic[:6] in (b"GIF87a", b"GIF89a")),
-                       ".webp": ("image/webp", magic[:4] == b"RIFF" and magic[8:12] == b"WEBP")}
+                       ".webp": ("image/webp", magic[:4] == b"RIFF" and magic[8:12] == b"WEBP"),
+                       ".tif": ("image/tiff", tiff), ".tiff": ("image/tiff", tiff),
+                       ".pdf": ("application/pdf", magic.startswith(b"%PDF-"))}
         mime, valid = image_types.get(suffix, (None, False))
         if not valid:
             raise Problem("此格式暂不支持预览，请下载后用相应软件打开。", 415)
+        if mime in ("image/tiff", "application/pdf") and size > MAX_DOCUMENT_PREVIEW:
+            raise Problem("TIFF / PDF 预览上限为 64 MB，请下载查看。", 413)
+        if mime == "application/pdf":
+            return {"path": path, "mime": mime, "name": name}
         return path, mime
 
     def save(self, payload, record_id=None):
@@ -2754,7 +3022,11 @@ class Store:
                         raise Problem(STALE_RECORD, 409)
                     if "precursors" not in payload and current["precursors"] and payload.get("precursor") == current["precursor"]:
                         payload = {**payload, "precursors": json.loads(current["precursors"])}
-                project_id = payload.get("project_id", current["project_id"] if current else "default")
+                if not current and "project_id" not in payload:
+                    row = db.execute("SELECT id FROM projects ORDER BY (id='default') DESC, rowid LIMIT 1").fetchone()
+                    project_id = row[0] if row else None
+                else:
+                    project_id = payload.get("project_id", current["project_id"] if current else None)
                 if not isinstance(project_id, str) or not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                     raise Problem("请选择有效的实验项目。")
                 disabled = set()
@@ -2834,6 +3106,8 @@ class Store:
                     db.execute("UPDATE experiments SET " + ", ".join(f"{key}=?" for key in columns) +
                                ", updated_at=?, revision=revision+1 WHERE id=?",
                                (*columns.values(), now, record_id))
+                    if current["project_id"] != project_id:
+                        self.move_record_reviews(db, record_id, project_id)
                 else:
                     record_id = self.insert_record(db, clean, now)
                 self.remember_condition_options(db, clean, disabled_columns)
@@ -3071,8 +3345,8 @@ class Store:
                     self.log_history(db, before_rows, "bulk")
             result = {"preview": preview, "updated": len(updates), "rows": rows}
             if not preview:
-                result["records"] = [record for record in self.list() if record["id"] in ids]
-                result["condition_options"] = self.catalog()["condition_options"]
+                result["records"] = self.list(ids=ids)
+                result["condition_options"] = self.condition_options()
             return result
 
     def archive(self, record_id, payload):
@@ -3093,11 +3367,11 @@ class Store:
                        ((int(archived), now, record_id) for record_id in rows))
         self.log_history(db, rows, "archive")
 
-    def archive_import_batch(self, batch_id):
+    def archive_import_batch(self, batch_id, language="zh"):
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM history_batches WHERE id=? AND action='import' AND source='import'", (batch_id,)).fetchone():
-                raise Problem("找不到这次导入。", 404)
+                raise Problem("Import batch not found." if language == "en" else "找不到这次导入。", 404)
             records = db.execute("""SELECT experiments.*, history_entries.after_revision AS imported_revision
                                     FROM history_entries JOIN experiments ON experiments.id=history_entries.record_id
                                     WHERE batch_id=? ORDER BY history_entries.rowid""", (batch_id,)).fetchall()
@@ -3433,7 +3707,7 @@ class Store:
                     result["file"] = {key: after[key] for key in FILE_FIELDS}
                 if action != "update":
                     result["trash_count"] = self.trash_count(db)
-            records = {record["id"]: record for record in self.list() if record["id"] in record_ids}
+            records = {record["id"]: record for record in self.list(ids=record_ids)}
             result["records"] = [records[record_id] for record_id in record_ids]
         return result
 
@@ -3527,14 +3801,16 @@ class Store:
             except OSError as exc:
                 logging.getLogger(__name__).warning("无法移出无记录的附件副本 %s: %s", path.name, exc)
 
-    def file(self, file_id):
+    def file(self, file_id, *, include_kind=False):
         with self.connect() as db:
-            row = db.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+            row = db.execute("SELECT id, name, kind FROM files WHERE id=?", (file_id,)).fetchone()
         if not row:
             raise Problem("附件不存在。", 404)
         path = self.files / row["id"]
         if not path.is_file():
             raise Problem("附件文件缺失，请检查数据目录或备份。", 404)
+        if include_kind:
+            return path, row["name"], row["kind"]
         return path, row["name"]
 
     def share_experiments(self, ids, revisions, destination, language):
@@ -3599,16 +3875,14 @@ class Store:
         """Copy the live database consistently; return the attachments and source photos it references."""
         with self.lock, self.connect() as source:
             pending = self.recover_local_catalog()
-            target = sqlite3.connect(destination)
-            try:
+            with closing(sqlite3.connect(destination)) as target:
                 source.backup(target)
+                target.execute("PRAGMA journal_mode=DELETE").fetchone()
                 target.row_factory = sqlite3.Row
                 files = [dict(row) for row in target.execute("SELECT id, name, size, sha256 FROM files ORDER BY id")]
                 sources = [dict(row) for row in target.execute("SELECT id, name, sha256 FROM review_sources ORDER BY id")]
                 summary = {"records": target.execute("SELECT COUNT(*) FROM experiments").fetchone()[0],
                            "catalog_id": json.loads(target.execute("SELECT value FROM app_settings WHERE key='catalog_id'").fetchone()[0])}
-            finally:
-                target.close()
             conventions = self.local_catalog_bytes() if pending is None else pending
         return files, sources, summary, conventions
 
@@ -3620,9 +3894,22 @@ class Store:
             with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
                 archive.write(snapshot, "data/experiments.sqlite3")
                 for file in files:
-                    stored = Path(file["name"]).suffix.lower() in COMPRESSED_SUFFIXES
-                    archive.write(self.files / file["id"], "data/files/" + file["id"],
-                                  compress_type=zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
+                    path = self.files / file["id"]
+                    digest = hashlib.sha256()
+                    try:
+                        if not path.is_file():
+                            raise FileNotFoundError(path)
+                        member = zipfile.ZipInfo.from_file(path, "data/files/" + file["id"])
+                        stored = Path(file["name"]).suffix.lower() in COMPRESSED_SUFFIXES
+                        member.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+                        with path.open("rb") as source, archive.open(member, "w") as target:
+                            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                                target.write(chunk)
+                    except FileNotFoundError as exc:
+                        raise Problem(f"附件文件缺失：{file['name']}", 409) from exc
+                    if digest.hexdigest() != file["sha256"]:
+                        raise Problem(f"附件校验失败：{file['name']}", 409)
                 for source in review_sources:
                     archive.write(self.data / "review-sources" / source["id"], "data/review-sources/" + source["id"],
                                   compress_type=zipfile.ZIP_STORED)
@@ -3635,9 +3922,9 @@ class Store:
         self.put_setting("last_backup", {"kind": "zip", "path": "", "time": timestamp(), "records": summary["records"],
                                          "files": summary["files"], "bytes": summary["bytes"]})
 
-    def backup_status(self):
-        with self.connect() as db:
-            last, folder = self.setting(db, "last_backup"), self.setting(db, "backup_folder", "")
+    def backup_status(self, db=None):
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            last, folder = self.setting(connection, "last_backup"), self.setting(connection, "backup_folder", "")
         with self.backup_state_lock:
             progress = dict(self.backup_progress)
         return {**progress, "last": last, "folder": folder, "stale_after_days": STALE_BACKUP_DAYS}
@@ -3655,8 +3942,8 @@ class Store:
             raise Problem("请填写备份文件夹的完整路径，例如 E:\\实验数据备份。")
         target = target.resolve()
         live = self.data.resolve()
-        mirror = target / "data"
-        if target == live or target.is_relative_to(live) or mirror == live or live.is_relative_to(mirror):
+        mirror = (target / "data").resolve()
+        if target.is_relative_to(live) or mirror.is_relative_to(live) or live.is_relative_to(mirror):
             raise Problem("备份文件夹不能是当前实验库的数据目录或其子目录，请选择另一个位置（最好是另一块磁盘）。")
         if target.exists() and not target.is_dir():
             raise Problem("备份路径已存在且不是文件夹。")
@@ -3676,17 +3963,32 @@ class Store:
 
     def check_backup_catalog(self, target):
         marker = target / BACKUP_MARKER
+        database = target / "data" / "experiments.sqlite3"
+        if not marker.exists() and not database.exists():
+            return
+        with self.connect() as db:
+            catalog_id = self.setting(db, "catalog_id")
+        if not isinstance(catalog_id, str) or not catalog_id:
+            raise Problem("无法确认当前实验库的备份身份。", 409)
         if marker.exists():
             try:
                 info = json.loads(marker.read_text(encoding="utf-8"))
+                if not isinstance(info, dict):
+                    raise ValueError("Invalid backup marker")
             except (OSError, ValueError):
                 raise Problem("目标文件夹的备份说明文件无法读取，请换一个空文件夹。")
-            with self.connect() as db:
-                catalog_id = self.setting(db, "catalog_id")
-            if info.get("catalog_id") != catalog_id:
+            if info.get("catalog_id") != catalog_id or info.get("app", BACKUP_APP) != BACKUP_APP:
                 raise Problem("目标文件夹保存的是另一个实验库的备份，请换一个文件夹。", 409)
-        elif (target / "data" / "experiments.sqlite3").exists():
-            raise Problem("目标文件夹已有实验库文件，但不是本程序生成的备份。请换一个空文件夹。", 409)
+            return
+        if database.is_file():
+            try:
+                with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    db.row_factory = sqlite3.Row
+                    if self.setting(db, "catalog_id") == catalog_id:
+                        return
+            except (OSError, sqlite3.Error, ValueError):
+                pass
+        raise Problem("目标文件夹已有实验库文件，但不是本程序生成的备份。请换一个空文件夹。", 409)
 
     def start_folder_backup(self, payload):
         if not self.backup_guard.acquire(blocking=False):
@@ -3697,12 +3999,20 @@ class Store:
             self.set_backup_progress(state="running", phase="prepare", target=str(target), verify=verify, error="",
                                      started_at=timestamp(), finished_at="", total_files=0, done_files=0,
                                      copied_files=0, total_bytes=0, done_bytes=0, copied_bytes=0)
-            worker = threading.Thread(target=self.run_folder_backup, args=(target, verify), name="catalog-backup", daemon=True)
-            worker.start()
+            worker = threading.Thread(target=self.run_folder_backup, args=(target, verify), name="catalog-backup", daemon=False)
+            with self.backup_state_lock:
+                worker.start()
+                self.backup_worker = worker
         except Exception:
             self.backup_guard.release()
             raise
         return self.backup_status()
+
+    def wait_for_folder_backup(self):
+        with self.backup_state_lock:
+            worker = self.backup_worker
+        if worker is not None:
+            worker.join()
 
     def run_folder_backup(self, target, verify):
         try:
@@ -3768,12 +4078,9 @@ class Store:
         try:
             with self.file_copy_lock:
                 files, sources, summary, conventions = self.snapshot_database(snapshot)
-                check = sqlite3.connect(snapshot)
-                try:
+                with closing(sqlite3.connect(snapshot)) as check:
                     if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                         raise Problem("数据库快照完整性检查未通过，备份未完成。请查看服务日志。", 500)
-                finally:
-                    check.close()
                 entries = [(self.files / item["id"], mirror / "files" / item["id"], item["sha256"], item.get("size"), item["name"]) for item in files]
                 entries += [(self.data / "review-sources" / item["id"], mirror / "review-sources" / item["id"], item["sha256"], None, item["name"]) for item in sources]
                 missing = [name for source, _, _, _, name in entries if not source.is_file()]
@@ -3823,7 +4130,7 @@ class Store:
         finally:
             snapshot.unlink(missing_ok=True)
             history_copy.unlink(missing_ok=True)
-        info = {"app": "experiment-data-catalog-backup", "catalog_id": summary["catalog_id"], "schema_version": SCHEMA_VERSION,
+        info = {"app": BACKUP_APP, "catalog_id": summary["catalog_id"], "schema_version": SCHEMA_VERSION,
                 "time": timestamp(), "records": summary["records"], "files": len(files), "review_sources": len(sources),
                 "bytes": sum(item["size"] for item in files)}
         marker = target / BACKUP_MARKER
@@ -3924,29 +4231,33 @@ class Handler(BaseHTTPRequestHandler):
             message = message.replace(credential, "[redacted]")
         super().log_message("%s", message)
 
-    def send_headers(self, status, content_type, length, filename=None, *, headers=()):
+    def send_headers(self, status, content_type, length, filename=None, *, headers=(), pdf_preview=False):
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(length))
+        if content_type:
+            self.send_header("Content-Type", content_type)
+        if length is not None:
+            self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        csp = ("default-src 'none'; object-src 'self'; frame-ancestors 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" if pdf_preview
+               else "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", csp)
         if filename:
-            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename))
+            self.send_header("Content-Disposition", ("inline" if pdf_preview else "attachment") + "; filename*=UTF-8''" + quote(filename))
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
 
-    def send_json(self, value, status=200):
+    def send_json(self, value, status=200, *, headers=()):
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
-        self.send_headers(status, "application/json; charset=utf-8", len(data))
+        self.send_headers(status, "application/json; charset=utf-8", len(data), headers=headers)
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def send_file(self, path, content_type, filename=None, *, status=200):
+    def send_file(self, path, content_type, filename=None, *, status=200, pdf_preview=False):
         with path.open("rb") as stream:
-            self.send_headers(status, content_type, os.fstat(stream.fileno()).st_size, filename)
+            self.send_headers(status, content_type, os.fstat(stream.fileno()).st_size, filename, pdf_preview=pdf_preview)
             if self.command != "HEAD":
                 shutil.copyfileobj(stream, self.wfile)
 
@@ -3971,16 +4282,68 @@ class Handler(BaseHTTPRequestHandler):
         store, payload = self.server.store, self.json_body()
         with store.lock:
             saved_id = store.save(payload, record_id)
-            records = store.list()
-            record = next(row for row in records if row["id"] == saved_id)
-            result = {"id": saved_id, "record": record, "condition_options": store.catalog()["condition_options"]}
+            record, = store.list(ids=(saved_id,))
+            result = {"id": saved_id, "record": record, "condition_options": store.condition_options()}
             if "shared_token" in payload:
-                project = record["project_id"]
-                prefixes = store.grouping_prefixes
-                key = experiment_key(record["experiment_no"], prefixes)
-                result["records"] = [row for row in records if row["project_id"] == project
-                                     and experiment_key(row["experiment_no"], prefixes) == key and not row["archived"] and not is_dataset(row)]
+                with store.connect() as db:
+                    members = store.group_records(db, record["project_id"], record["experiment_no"],
+                                                  "id, sample_id, experiment_no, notes, series")
+                    result["records"] = store.list(ids=(row["id"] for row in members), db=db)
         return self.send_json(result, 200 if record_id else 201)
+
+    def send_experiments(self):
+        store = self.server.store
+        with store.lock, store.connect() as db:
+            local = store.local_catalog()
+            db.execute("BEGIN")
+            backup, onboarding = store.backup_status(db), store.onboarding(db)
+            demo_project_id = store.setting(db, "demo_project_id")
+            etag = store.experiments_etag(db, self.server.instance, backup, onboarding, demo_project_id)
+            headers = (("ETag", etag),)
+            tags = {part.strip().removeprefix("W/") for value in self.headers.get_all("If-None-Match", [])
+                    for part in value.split(",")}
+            if "*" in tags or etag in tags:
+                result = None
+            else:
+                templates = store.template_versions(db)
+                conventions = store.conventions(local)
+                project_settings = store.project_settings_map(db, conventions["phase_presets"])
+                conventions["phase_presets"].update({project: entry["settings"]["phase_presets"]
+                                                     for project, entry in project_settings.items() if entry["revision"]})
+                result = {"experiments": store.list(db=db, template_versions=templates),
+                          **store.catalog(db=db, template_versions=templates), "template_versions": templates, "backup": backup,
+                          "translations": store.local_translations(local), "conventions": conventions,
+                          "project_settings": project_settings, "onboarding": onboarding, "demo_project_id": demo_project_id,
+                          "trash_count": store.trash_count(db), "category_counts": store.category_counts(db)}
+        if result is None:
+            return self.send_headers(304, None, None, headers=headers)
+        return self.send_json(result, headers=headers)
+
+    def send_export(self, ids, language):
+        store = self.server.store
+        with store.lock, store.connect() as db:
+            try:
+                records = store.list(ids=ids, db=db)
+            except UnicodeEncodeError as exc:
+                raise Problem("Invalid record IDs." if language == "en" else "记录编号格式不正确。") from exc
+            projects = {row["project_id"] for row in records}
+            project_settings = {row["id"]: store.project_settings(db, row["id"])
+                                for row in db.execute("SELECT id FROM projects ORDER BY rowid") if row["id"] in projects}
+        data = export_csv(records, language, project_settings=project_settings)
+        self.send_headers(200, "text/csv; charset=utf-8", len(data), "Experiment-data.csv")
+        return self.wfile.write(data)
+
+    def send_share(self, ids, revisions, language):
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                package = Path(folder) / "experiments.zip"
+                self.server.store.share_experiments(ids, revisions, package, language)
+                return self.send_file(package, "application/zip", "Experiments-" + date.today().isoformat() + ".zip")
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+            raise Problem("Free up temporary disk space or export fewer experiments." if language == "en"
+                          else "临时磁盘空间不足，请腾出空间或减少导出的实验。", 507) from exc
 
     def valid_token(self, value):
         return bool(value and value.isascii() and secrets.compare_digest(value, self.server.session_token))
@@ -4047,9 +4410,12 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         path, store = self.route, self.server.store
         if self.command != "GET":
-            if self.headers.get("Origin") not in {"http://" + host for host in self.allowed_hosts} or self.headers.get("X-Catalog-Local") != "1":
+            if (self.headers.get("Origin") not in {"http://" + host for host in self.allowed_hosts}
+                    or self.headers.get("X-Catalog-Local") != "1"
+                    or any(value.strip().lower() == "cross-site" for value in self.headers.get_all("Sec-Fetch-Site", ()))):
                 raise Problem("请从本机实验数据目录页面操作。", 403)
-        query = parse_qs(self.url.query, keep_blank_values=self.command == "POST" and path.endswith("/files"))
+        query = parse_qs(self.url.query, keep_blank_values=path.endswith("/preview") or path == "/api/export.csv" or
+                         (self.command == "POST" and path.endswith("/files")))
         if path == "/api/local-catalog" and self.command == "GET":
             return self.send_json(store.get_local_catalog())
         if path == "/api/local-catalog" and self.command == "PUT":
@@ -4062,6 +4428,8 @@ class Handler(BaseHTTPRequestHandler):
         project_match = re.fullmatch(r"/api/projects/([^/]+)", path)
         if project_match and self.command == "PUT":
             return self.send_json(store.rename_project(project_match[1], self.json_body()))
+        if project_match and self.command == "DELETE":
+            return self.send_json(store.delete_project(project_match[1]))
         if self.command == "GET":
             if path == "/":
                 if self.scoped:
@@ -4074,7 +4442,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.scoped:
                 static = {"/app.js": ("web/app.js", "text/javascript"),
                           "/i18n.js": ("web/i18n.js", "text/javascript"),
-                          "/newapi-theme.css": ("web/newapi-theme.css", "text/css"),
+                          "/theme.css": ("web/theme.css", "text/css"),
                           "/style.css": ("web/style.css", "text/css"),
                           "/notices.txt": ("THIRD_PARTY_NOTICES.txt", "text/plain"),
                           "/license.txt": ("LICENSE", "text/plain")}
@@ -4094,18 +4462,7 @@ class Handler(BaseHTTPRequestHandler):
                             archive.write(ROOT / name, PACKAGE_NAME + "/" + name)
                     return self.send_file(archive_path, "application/zip", PACKAGE_NAME + "-source.zip")
             if path == "/api/experiments":
-                with store.lock, store.connect() as db:
-                    local = store.local_catalog()
-                    conventions = store.conventions(local)
-                    project_settings = store.project_settings_map(db, conventions["phase_presets"])
-                    conventions["phase_presets"].update({project: entry["settings"]["phase_presets"]
-                                                         for project, entry in project_settings.items() if entry["revision"]})
-                    result = {"experiments": store.list(), **store.catalog(), "backup": store.backup_status(),
-                              "translations": store.local_translations(local), "conventions": conventions,
-                              "project_settings": project_settings, "onboarding": store.onboarding(db),
-                              "demo_project_id": store.setting(db, "demo_project_id"),
-                              "trash_count": store.trash_count(db), "category_counts": store.category_counts(db)}
-                return self.send_json(result)
+                return self.send_experiments()
             if path == "/api/trash":
                 return self.send_json(store.trash(query.get("project_id", [""])[0]))
             if path == "/api/backup/status":
@@ -4113,7 +4470,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/experiment-defaults":
                 return self.send_json(store.shared_defaults(query.get("project_id", [""])[0], query.get("experiment_no", [""])[0]))
             if path == "/api/condition-options":
-                return self.send_json({"condition_options": store.catalog()["condition_options"]})
+                return self.send_json({"condition_options": store.condition_options()})
             if path == "/api/history":
                 offset = query.get("offset", ["0"])[0]
                 if not offset.isdecimal():
@@ -4132,8 +4489,16 @@ class Handler(BaseHTTPRequestHandler):
                 file_id, action = match.groups()
                 try:
                     if action:
-                        preview = store.preview(file_id)
+                        axes = []
+                        for axis in ("x", "y"):
+                            value = query.get(axis, [None])[0]
+                            if value is not None and not re.fullmatch(r"-?[0-9]{1,10}", value):
+                                raise Problem(INVALID_PREVIEW_COLUMNS)
+                            axes.append(int(value) if value is not None else None)
+                        preview = store.preview(file_id, *axes)
                         if isinstance(preview, dict):
+                            if "path" in preview:
+                                return self.send_file(preview["path"], preview["mime"], preview["name"], pdf_preview=True)
                             return self.send_json(preview)
                         return self.send_file(*preview)
                     file_path, name = store.file(file_id)
@@ -4141,27 +4506,16 @@ class Handler(BaseHTTPRequestHandler):
                 except FileNotFoundError:
                     raise Problem("附件文件缺失，请检查数据目录或备份。", 404)
             if path == "/api/export.csv":
-                selected = set(query.get("ids", [""])[0].split(","))
-                with store.lock, store.connect() as db:
-                    records = [record for record in store.list() if record["id"] in selected]
-                    project_settings = store.project_settings_map(db, {})
-                data = export_csv(records, query.get("lang", ["zh"])[0], project_settings=project_settings)
-                self.send_headers(200, "text/csv; charset=utf-8", len(data), "Experiment-data.csv")
-                return self.wfile.write(data)
+                lang = query.get("lang", ["zh"])[0]
+                if lang not in ("zh", "en"):
+                    raise Problem("不支持的导出语言。")
+                return self.send_export(query.get("ids", [""])[0].split(","), lang)
             if path == "/api/experiments/share.zip":
                 lang = query.get("lang", ["zh"])[0]
                 revisions = query.get("revisions", [""])[0].split(",")
                 if any(not re.fullmatch(r"[1-9][0-9]{0,14}", version) for version in revisions):
                     raise Problem("Select experiments to export." if lang == "en" else "请选择要导出的实验。")
-                try:
-                    with tempfile.TemporaryDirectory() as folder:
-                        package = Path(folder) / "experiments.zip"
-                        store.share_experiments(query.get("ids", [""])[0].split(","), list(map(int, revisions)), package, lang)
-                        return self.send_file(package, "application/zip", "Experiments-" + date.today().isoformat() + ".zip")
-                except OSError as exc:
-                    if exc.errno != errno.ENOSPC:
-                        raise
-                    raise Problem("Free up temporary disk space or export fewer experiments." if lang == "en" else "临时磁盘空间不足，请腾出空间或减少导出的实验。", 507) from exc
+                return self.send_share(query.get("ids", [""])[0].split(","), list(map(int, revisions)), lang)
             if path == "/api/backup.zip":
                 if not store.backup_guard.acquire(blocking=False):
                     raise Problem("已有备份正在进行，请等待完成。", 409)
@@ -4179,6 +4533,30 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     store.backup_guard.release()
         if self.command == "POST":
+            if path in ("/api/export.csv", "/api/experiments/share.zip"):
+                payload = self.json_body(MAX_EXPORT_BODY)
+                language = payload.get("lang", "zh") if isinstance(payload, dict) else "zh"
+                if language not in ("en", "zh"):
+                    raise Problem("请选择导出语言（zh 或 en）。")
+                share = path.endswith("/share.zip")
+                ids = payload.get("ids") if isinstance(payload, dict) else None
+                invalid = Problem("Select experiments to export." if language == "en" else "请选择要导出的实验。")
+                if not isinstance(ids, list) or len(ids) > (500 if share else 50000) or any(not isinstance(key, str) for key in ids):
+                    raise invalid
+                if not share:
+                    return self.send_export(ids, language)
+                revisions = payload.get("revisions")
+                if not ids or not isinstance(revisions, list) or len(revisions) != len(ids):
+                    raise invalid
+                versions = []
+                for revision in revisions:
+                    if isinstance(revision, str) and re.fullmatch(r"[0-9]+", revision):
+                        digits = revision.lstrip("0")
+                        revision = int(digits) if 1 <= len(digits) <= 19 else 0
+                    if type(revision) is not int or revision <= 0:
+                        raise invalid
+                    versions.append(revision)
+                return self.send_share(ids, versions, language)
             preset_match = re.fullmatch(r"/api/projects/([^/]+)/preset", path)
             if preset_match:
                 return self.send_json(store.apply_project_preset(preset_match[1], self.json_body()))
@@ -4194,15 +4572,15 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.rfile.read(size)
                 if len(data) != size:
                     raise Problem(UNREADABLE_IMPORT)
-                return self.send_json(store.parse_record_upload(query.get("name", [""])[0], query.get("sheet", [None])[0], data))
+                lang = query.get("lang", [""])[0] or "zh"
+                return self.send_json(store.parse_record_upload(query.get("name", [""])[0], query.get("sheet", [None])[0], data, lang=lang))
             if path == "/api/import/records/preview":
                 return self.send_json(store.import_records(self.json_body()))
             if path == "/api/import/records/commit":
                 return self.send_json(store.import_records(self.json_body(), commit=True), 201)
             match = re.fullmatch(r"/api/import/batches/([a-f0-9]{32})/archive", path)
             if match:
-                self.json_body()
-                return self.send_json(store.archive_import_batch(match[1]))
+                return self.send_json(store.archive_import_batch(match[1], record_import_language(self.json_body())))
             match = re.fullmatch(r"/api/files/([a-f0-9]{32})/(update|delete)", path)
             if match:
                 return self.send_json(store.change_file(*match.groups(), self.json_body()))
@@ -4339,11 +4717,14 @@ def make_server(data_dir, port=8765, *, server_type=LocalHTTPServer):
         try:
             close()
         finally:
-            if lock.handle is not None:
-                try:
-                    session_path.unlink(missing_ok=True)
-                finally:
-                    lock.release()
+            try:
+                server.store.wait_for_folder_backup()
+            finally:
+                if lock.handle is not None:
+                    try:
+                        session_path.unlink(missing_ok=True)
+                    finally:
+                        lock.release()
 
     server.server_close = server_close
     return server

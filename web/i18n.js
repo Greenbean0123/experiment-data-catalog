@@ -595,7 +595,7 @@ const CatalogI18n = (() => {
     "数据附件": "Attachments", "打开详情": "Open details", "新建第一条实验": "Create your first experiment",
     "— 表示尚未记录；0 是有效实验数值。": "— means unknown; 0 is a recorded value.",
     "勾选 2–6 条实验，可并排比较条件。": "Select 2–6 experiments to compare conditions.",
-    "界面基于": "UI based on", "下载源码": "Source code", "读取中": "Loading", "保存条件，关联实验数据。": "Record conditions and link your experimental data.",
+    "界面基于": "UI based on", "开源声明": "Open-source notices", "下载源码": "Source code", "读取中": "Loading", "保存条件，关联实验数据。": "Record conditions and link your experimental data.",
     "关闭编辑": "Close editor", "样品编号必填。未知条件请留空，后续可随时补全。": "A sample ID is required. Leave unknown conditions blank; you can complete them later.",
     "有未保存的修改或正在处理的操作。确定关闭窗口吗？": "There are unsaved changes or an operation in progress. Close the window?",
     "基本信息": "Basic information", "样品编号": "Sample ID", "例如 XY-III-363-05": "e.g. XY-III-363-05",
@@ -675,11 +675,88 @@ const CatalogI18n = (() => {
     "操作未完成，请检查磁盘空间及服务日志；页面内容尚未清空。": "The operation did not complete. Check disk space and the server log. Your page contents have been preserved.",
     "字段无效或过长：{field}": "Invalid or too long: {field}",
     "{field} 必须在 {min} 到 {max} 之间；未知时留空。": "{field} must be between {min} and {max}. Leave it blank if unknown.",
-    "同类型附件 {name} 已存在，未覆盖。请重命名后再上传。": "An attachment named {name} already exists for this data type. It was not overwritten. Rename it before uploading."
+    "同类型附件 {name} 已存在，未覆盖。请重命名后再上传。": "An attachment named {name} already exists for this data type. It was not overwritten. Rename it before uploading.",
+    "请选择有效且不同的 X/Y 列。": "Choose valid, distinct X and Y columns.",
+    "文本数据超过 20000 行，请下载查看。": "Text data exceeds 20,000 rows. Download the file to view it.",
+    "文本数据预览上限为 5 MB，请下载查看。": "Text data preview is limited to 5 MB. Download the file to view it.",
+    "暂时无法预览此文本数据的编码或格式，请下载查看。": "This text file's encoding or format cannot be previewed. Download the file to view it.",
+    "TIFF / PDF 预览上限为 64 MB，请下载查看。": "TIFF / PDF preview is limited to 64 MB. Download the file to view it.",
+    "请使用移除示例项目的操作。": "Use the Demo catalog control to remove the demo project.",
+    "至少需要保留一个项目。": "At least one project must be kept.",
+    "项目仍有样品或待核对项，无法删除。": "This project still has samples or review items and cannot be deleted.",
+    "无法确认当前实验库的备份身份。": "Cannot verify the backup identity of this catalog.",
+    "记录编号格式不正确。": "Invalid record IDs.",
+    "请选择导出语言（zh 或 en）。": "Choose an export language (zh or en).",
+    "删除空白项目": "Delete empty project",
+    "删除空白项目“{name}”？该项目下没有任何样品，删除后不可恢复。": "Delete the empty project “{name}”? It contains no samples and this cannot be undone.",
+    "已删除空白项目 {name}。": "Deleted empty project {name}.",
+    "浏览…": "Browse…",
+    "切换数据目录…": "Switch data folder…",
+    "当前数据目录：{path}": "Current data folder: {path}",
+    "正在切换到所选实验库目录…": "Switching to the selected catalog folder…",
+    "外部打开": "Open externally",
+    "在默认程序中打开只读副本": "Open a read-only copy in the default app",
+    "在 Lab Plot Toolbox 中打开": "Open in Lab Plot Toolbox",
+    "已打开只读附件副本。": "Opened a read-only copy of the attachment.",
+    "已打开 Lab Plot Toolbox 并在文件夹中选中只读副本，可直接拖入窗口。": "Opened Lab Plot Toolbox and selected a read-only copy in Explorer; drag it into the window.",
+    "横轴": "X axis",
+    "纵轴": "Y axis",
+    "适应窗口": "Fit",
+    "原始大小": "100%",
+    "缩小": "Zoom out",
+    "放大": "Zoom in",
+    "TIFF 图像无法解码，请下载后用专业软件查看。": "This TIFF image could not be decoded for preview. Download it to view in another app.",
+    "正在解码 TIFF 图像…": "Decoding TIFF image…",
+    "将文件拖放到此处，或按 Ctrl+V 粘贴截图": "Drop files here, or press Ctrl+V to paste a screenshot",
+    "已从剪贴板载入 {count} 张图片，确认数据类别后点击“添加文件”。": "Loaded {count} image(s) from the clipboard. Check the category, then select Add files.",
+    "选择单个未归档样品后，可在此直接上传、拖入或 Ctrl+V 粘贴附件。": "Select a single active sample to upload, drop, or Ctrl+V paste attachments right here.",
+    "正在准备下载…": "Preparing download…",
+    "文本数据预览": "Tabular data preview",
+    "曲线预览": "Curve preview",
+    "PDF 文档预览": "PDF document preview",
+    "请在文件选择框或拖入 CSV / .xlsx 文件。": "Choose or drop a CSV or .xlsx file.",
+    "快速跳转": "Jump to section",
+    "筛选选项…": "Filter options…",
+    "已选 {count} 项": "{count} selected",
+    "未选择": "None selected",
+    "展开其余 {count} 项": "Show {count} more",
+    "收起部分选项": "Show fewer",
+    "管理常用": "Manage presets",
+    "完成管理": "Done",
+    "没有匹配的选项，可点击右侧按钮新增。": "No matching options. Use Add on the right to create one.",
+    "更多筛选": "More filters",
+    "更多筛选（{count}）": "More filters ({count})",
+    "原始数值预览；未平滑、未归一化。": "Raw numeric preview; unsmoothed and unnormalized.",
+    "无法连接本地服务，请确认程序仍在运行。": "Cannot connect to the local service. Please make sure the app is still running.",
+    "项目设置格式不正确。": "Invalid project settings format.",
+    "关键字段最多支持 8 项。": "Up to 8 key fields are supported.",
+    "关键字段不能重复。": "Key fields cannot be duplicated.",
+    "物相预设最多支持 20 项，每项最多 80 个字符。": "Up to 20 phase presets are supported (up to 80 characters each).",
+    "物相预设不能重复。": "Phase presets cannot be duplicated.",
+    "本地约定格式不正确：": "Invalid local conventions format: ",
+    "找不到来源照片。": "Source photo not found.",
+    "来源照片缺失，请检查备份。": "Source photo is missing; please check your backups.",
+    "台账导入请求不正确。": "Invalid record import request.",
+    "这次文件导入已有保存回执。": "This file import already has a saved receipt.",
+    "目标样品已变化，请刷新后再上传。": "Target sample has changed; please refresh before uploading.",
+    "本次文件导入尚无保存回执。": "No saved receipt found for this file import.",
+    "附件文件缺失：": "Attachment file is missing: ",
+    "附件校验失败：": "Attachment checksum failed: ",
+    "不支持的导出语言。": "Unsupported export language.",
+    "请在本地实验目录页面中使用桌面控件。": "Open the local catalog page to use desktop controls.",
+    "请选择数据目录。": "Choose a data folder.",
+    "当前已打开该数据目录。": "This data folder is already open.",
+    "目标数据目录正在被其他窗口使用。": "The target data folder is currently in use by another window.",
+    "目标数据目录数据库版本受限或已损坏，无法打开。": "The target data folder has a newer or unreadable database and cannot be opened.",
+    "无法打开目标数据目录，请检查目录状态。": "Could not open the target data folder; please check the folder status.",
+    "请选择有效的附件与打开方式。": "Choose a valid attachment and application.",
+    "该文件类型存在执行风险，无法直接打开，请下载后检查。": "This file type cannot be launched directly for safety; download it to inspect manually.",
+    "未找到 Lab Plot Toolbox。": "Lab Plot Toolbox was not found.",
+    "未找到用于启动 Lab Plot Toolbox 的 Python 环境。": "Python was not found for Lab Plot Toolbox."
   };
 
   // Catalog-specific labels (series names, dataset titles, import-note wording) are derived from the user's
-  // own records, so they live in data/local-translations.json and arrive with the catalog via extend().
+  // own records, so they live in data/local-catalog.json and arrive with the catalog via extend().
   const baseEn = {...en};
   const categories = {}, datasetTitles = {}, noteLines = {}, noteRules = [];
   const textEntries = value => value && typeof value === "object" && !Array.isArray(value)
@@ -734,41 +811,40 @@ const CatalogI18n = (() => {
   }
 
   function translateError(message, language) {
-    if (language !== "en") return message;
-    if (en[message]) return en[message];
-    for (const prefix of ["标记已完成前请填写必填字段：", "附件内容已变化：", "附件缺失或大小已变化："]) {
-      if (message.startsWith(prefix)) return en[prefix] + message.slice(prefix.length);
+    const normalized = String(message || "").replace(/^(?:ValueError|RuntimeError|PermissionError|FileNotFoundError|OSError):\s*/, "");
+    if (language !== "en") return normalized;
+    if (Object.hasOwn(en, normalized)) return en[normalized];
+    for (const prefix of ["标记已完成前请填写必填字段：", "附件内容已变化：", "附件缺失或大小已变化：", "本地约定格式不正确：", "附件文件缺失：", "附件校验失败："]) {
+      if (normalized.startsWith(prefix)) return en[prefix] + normalized.slice(prefix.length);
     }
     for (const prefix of ["以下附件在实验库中缺失，备份未完成：", "附件校验值不一致，备份未完成：", "备份未完成："]) {
-      if (message.startsWith(prefix)) return en[prefix] + message.slice(prefix.length).replace(/、/g, ", ").replace(/ 等$/, ", …");
+      if (normalized.startsWith(prefix)) return en[prefix] + normalized.slice(prefix.length).replace(/、/g, ", ").replace(/ 等$/, ", …");
     }
-    let keyMatch = message.match(/^以下样品的模板没有字段 (.+)：(.+)$/);
+    let keyMatch = normalized.match(/^以下样品的模板没有字段 (.+)：(.+)$/);
     if (keyMatch) return `These samples' templates have no field ${keyMatch[1]}: ${keyMatch[2].replace(/、/g, ", ")}`;
-    keyMatch = message.match(/^以下样品所在项目已关闭字段 (.+)：(.+)$/);
+    keyMatch = normalized.match(/^以下样品所在项目已关闭字段 (.+)：(.+)$/);
     if (keyMatch) return `These samples' projects have switched off ${keyMatch[1]}: ${keyMatch[2].replace(/、/g, ", ")}`;
-    keyMatch = message.match(/^以下样品的单位与所填单位不同：(.+)$/);
+    keyMatch = normalized.match(/^以下样品的单位与所填单位不同：(.+)$/);
     if (keyMatch) return `These samples use a different unit from the one entered: ${keyMatch[1].replace(/、/g, ", ")}`;
-    keyMatch = message.match(/^以下实验在新的编号前缀下会合并，但共用条件不一致：(.+)。请先统一这些实验的共用条件，再修改前缀。$/);
+    keyMatch = normalized.match(/^以下实验在新的编号前缀下会合并，但共用条件不一致：(.+)。请先统一这些实验的共用条件，再修改前缀。$/);
     if (keyMatch) return `These experiments would merge under the new prefixes but their shared conditions differ: ${keyMatch[1].replace(/、/g, ", ")}. Make their shared conditions agree before changing the prefixes.`;
-    keyMatch = message.match(/^项目已关闭字段 (.+)，不能导入到该字段。$/);
+    keyMatch = normalized.match(/^项目已关闭字段 (.+)，不能导入到该字段。$/);
     if (keyMatch) return `The project has switched off ${keyMatch[1]}; nothing can be imported into it.`;
-    keyMatch = message.match(/^第 (\d+) 行 (.+) 不是有效的数值。$/);
+    keyMatch = normalized.match(/^第 (\d+) 行 (.+) 不是有效的数值。$/);
     if (keyMatch) return `Row ${keyMatch[1]}: ${keyMatch[2]} is not a valid number.`;
-    keyMatch = message.match(/^第 (\d+) 行 ([^：]+)：(.+)$/);
+    keyMatch = normalized.match(/^第 (\d+) 行 ([^：]+)：(.+)$/);
     if (keyMatch) return `Row ${keyMatch[1]} · ${keyMatch[2]}: ${translateError(keyMatch[3], language)}`;
-    keyMatch = message.match(/^还有 (\d+) 行有错误，请修正后再导入。$/);
+    keyMatch = normalized.match(/^还有 (\d+) 行有错误，请修正后再导入。$/);
     if (keyMatch) return `${keyMatch[1]} rows still have errors. Fix them before importing.`;
-    keyMatch = message.match(/^本地约定格式不正确：(.+)$/);
-    if (keyMatch) return `Invalid catalog conventions: ${keyMatch[1]}`;
-    let match = message.match(/^备份磁盘空间不足：还需要约 (.+) GB，可用 (.+) GB。$/);
+    let match = normalized.match(/^备份磁盘空间不足：还需要约 (.+) GB，可用 (.+) GB。$/);
     if (match) return `Not enough space on the backup disk: about ${match[1]} GB needed, ${match[2]} GB available.`;
-    match =message.match(/^(.+) 格式不正确或内容过长。$/);
+    match = normalized.match(/^(.+) 格式不正确或内容过长。$/);
     if (match) return translate("字段无效或过长：{field}", language, {field: match[1]});
-    match = message.match(/^(.+) 必须是 (.+) 到 (.+) 范围内的有限数值，未知时留空。$/);
+    match = normalized.match(/^(.+) 必须是 (.+) 到 (.+) 范围内的有限数值，未知时留空。$/);
     if (match) return translate("{field} 必须在 {min} 到 {max} 之间；未知时留空。", language, {field: match[1], min: match[2], max: match[3]});
-    match = message.match(/^同类型附件 (.+) 已存在，未覆盖。请重命名后再上传。$/);
+    match = normalized.match(/^同类型附件 (.+) 已存在，未覆盖。请重命名后再上传。$/);
     if (match) return translate("同类型附件 {name} 已存在，未覆盖。请重命名后再上传。", language, {name: match[1]});
-    return message;
+    return normalized;
   }
 
   function apply(root, language) {

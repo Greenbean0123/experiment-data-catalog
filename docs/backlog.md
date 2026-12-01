@@ -13,14 +13,6 @@ user can hit in normal use that lose or silently change stored data, show wrong 
   dismissal (shown as covering no fields). The issue is shown again rather than hidden.
 - **Upgrade from v2: a multi-field dismissal edited before upgrade.** Dismiss missing `Pressure` and `Substrate` in v2, fill
   `Substrate`, upgrade, clear it again: both fields are pending. The issue is shown again rather than hidden.
-- **First-time folder backup interrupted while publishing its history file** (needs an injected failure): the folder keeps
-  a database but no marker, and a retry answers 409 until the folder is emptied. Make the interrupted publication
-  recoverable on retry.
-
-## From the M3 release checks (low)
-
-- **English import errors keep Chinese built-in labels**, e.g. `Row 2: 温度 is not a valid number`; the invalid-mapping
-  and missing-import-batch errors have no English entry yet. Translate built-in labels in import errors.
 
 ## Accepted residual risks (documented in the contracts)
 
@@ -32,6 +24,4 @@ user can hit in normal use that lose or silently change stored data, show wrong 
 
 ## Planned
 
-- M4: installer and updates, code signing, replace the AGPL-derived theme.
-- Let users remove or hide an unused, empty `default` project. Catalogs upgraded from an install that only used its own
-  project gain an empty `default` project at start-up (backend).
+- M4: installer and updates, code signing.

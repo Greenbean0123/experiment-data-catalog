@@ -9,13 +9,13 @@
 - 首次打开会在 `%LOCALAPPDATA%\ExperimentDataCatalog\data` 建立空白实验库。升级时更新解压的程序目录，数据目录可继续使用。
 - 使用现有实验库时，通过 `--data-dir` 传入含 `experiments.sqlite3` 和 `files` 的目录。在 PowerShell 中运行 `& ".\Experiment Data Catalog.exe" --data-dir "D:\实验数据\data"`。
 - 本地附件、实验包和备份通过系统保存窗口选择存放位置。关闭应用会停止其本地服务。关闭时若有草稿或正在执行的操作，应用会询问是否退出。
-- 桌面版使用本机端口 `18766`，日志在 `%LOCALAPPDATA%\ExperimentDataCatalog\desktop.log`。缺少 WebView2 时可从微软安装 Evergreen Runtime。
+- 桌面版启动时由系统自动分配空闲的本机端口（默认 `--port 0`）。日志在 `%LOCALAPPDATA%\ExperimentDataCatalog\desktop.log`。缺少 WebView2 时可从微软安装 Evergreen Runtime。
 
 - 程序没有代码签名，首次运行时 Windows SmartScreen 可能提示，选择“更多信息”→“仍要运行”。
 
 开发构建在 Windows x64 上使用 Python 3.12（64 位）：`py -3.12 -m venv .venv-desktop`，`.venv-desktop\Scripts\python.exe -m pip install -r requirements-desktop.txt`，再运行 `.venv-desktop\Scripts\python.exe -I package_desktop.py`（`-I` 让构建不读取本机的 PYTHONPATH 等环境设置），生成的 ZIP 位于 `dist`。`test_desktop.py` 检查桌面入口，`dist` 中有 ZIP 时还会解压并启动其中的程序做冒烟测试。
 
-**Desktop trial (Windows x64).** Extract the ZIP and run **Experiment Data Catalog.exe**. The app uses the installed WebView2 Runtime and ships with Python. Its blank catalog is created at `%LOCALAPPDATA%\ExperimentDataCatalog\data`. Launch with `--data-dir` to open an existing catalog folder. Closing the app also stops its local service. The build is not code-signed, so SmartScreen may warn on first run. To build: `py -3.12 -m venv .venv-desktop`, install `requirements-desktop.txt` into it, then run `.venv-desktop\Scripts\python.exe -I package_desktop.py` (`-I` keeps PYTHONPATH and other local Python settings out of the build).
+**Desktop trial (Windows x64).** Extract the ZIP and run **Experiment Data Catalog.exe**. The app uses the installed WebView2 Runtime and ships with Python. Its blank catalog is created at `%LOCALAPPDATA%\ExperimentDataCatalog\data`. Launch with `--data-dir` to open an existing catalog folder. The local service gets a free loopback port by default and stops when the app closes. The build is not code-signed, so SmartScreen may warn on first run. To build: `py -3.12 -m venv .venv-desktop`, install `requirements-desktop.txt` into it, then run `.venv-desktop\Scripts\python.exe -I package_desktop.py` (`-I` keeps PYTHONPATH and other local Python settings out of the build).
 
 ## 浏览器版
 
@@ -79,7 +79,7 @@ python server.py --open
 
 筛选按样品实际条件匹配，父行显示匹配数与该实验的样品总数。父行仅在条件一致时显示共同值，不同值或部分缺失会明确提示。CSV 包含折叠组内的匹配样品，并附实验编号与所属项目。
 
-左侧“实验项目”旁的 **＋** 或编辑器中的“新建项目”用于添加大项目。左侧 **数据类别** 可新增、选择或删除类型；上传文件时也能点击类型旁的 **＋**，当前已选文件会保留。删除面板显示所有项目（包含归档）的附件数量：有附件时必须选择另一个类别接收，文件副本、ID、校验值和来源保留；同一样品出现同名同类别冲突时整次操作回滚。至少保留一个类别；默认类别删除后重启不会复现。名称最长 80 字符，不区分大小写去重；自定义名称保留原文，内置标签支持中英文。项目暂不支持删除。
+左侧“实验项目”旁的 **＋** 或编辑器中的“新建项目”用于添加大项目。左侧 **数据类别** 可新增、选择或删除类型；上传文件时也能点击类型旁的 **＋**，当前已选文件会保留。删除面板显示所有项目（包含归档）的附件数量：有附件时必须选择另一个类别接收，文件副本、ID、校验值和来源保留；同一样品出现同名同类别冲突时整次操作回滚。至少保留一个类别；默认类别删除后重启不会复现。名称最长 80 字符，不区分大小写去重；自定义名称保留原文，内置标签支持中英文。
 
 在“实验工作台”中，选择“全部样品”会列出各条件的不同值；选择单个样品可查看自定义条件并打开编辑/上传弹窗。同编号但不同项目的实验分别列出。该页搜索编号和样品，不受实验列表中的条件筛选影响；资料集仍从实验管理的“实验列表”访问。
 
@@ -87,7 +87,7 @@ python server.py --open
 
 温度单位统一为 °C，反应/取样时间统一为 min。未知条件应留空；0 是有效数值。同一项目内样品编号必须唯一，包含已归档记录；不同项目允许相同的样品编号和实验编号。附件上传不会改动源文件；同一样品下相同名称和类型的附件不会被覆盖。
 
-单个附件最大 256 MB。仪器原始目录可以先打包成 ZIP，再作为附件添加。“实验工作台 → 数据与备注 → 数据预览”支持 PNG/JPEG/GIF/WebP 图片及 UTF-8 CSV。CSV 前两列为数值时默认显示曲线图，可切换“曲线图 / Plot”和“数值表 / Table”；多列 XRD 文件也支持，例如用 twotheta、yobs 绘图，ycal、bkg、diff 等其余列保留在表格。绘图保留文件顺序，不平滑、不归一化、不推断峰归属。CSV 预览上限 5 MB、20,000 行；表格最多显示 51 行、20 列，长单元格截取前 1,000 字符，完整数据可下载。非数值表格不强行绘图；ZIP、ITX、ASC 等原始格式仍需下载并使用相应软件，不读取 ZIP 内部绘图。
+单个附件最大 256 MB。仪器原始目录可以先打包成 ZIP，再作为附件添加。“实验工作台 → 数据与备注 → 数据预览”支持 PNG/JPEG/GIF/WebP 图片、科学 TIFF（`.tif/.tiff`）、PDF（`.pdf`），以及 UTF-8 或 GB18030 编码的表格和谱图文本（`.csv/.tsv/.txt/.xy/.asc`）。有至少两列数值时默认用前两列数值绘图，可分别切换 X/Y 列，也可切换到“数值表 / Table”查看其余列。例如，多列 XRD 文件可用 twotheta 和 yobs 绘图，在表格中查看 ycal、bkg、diff 等列。图中保留文件顺序和原始数值。TIFF 和 PDF 预览上限为 64 MB，文本预览上限为 5 MB 和 20,000 行。表格最多显示 51 行、20 列，长单元格截取前 1,000 字符，完整数据可下载。ZIP、ITX 等格式可下载后用相应软件打开。
 
 **Experiments** opens a Dashboard with real project statistics and recent records; use **Experiment list** for filtering and comparisons. The separate **Experiment workspace** has natural name sorting (A → Z / Z → A), a resizable experiment list, sample selection, and data categories. Under **Data and notes**, numeric CSV files default to **Plot**, with a **Table** toggle. The first two columns are plotted even in multi-column XRD files; all table columns remain available within the preview limits. **Data categories → Delete** requires a destination for existing attachments; files are preserved, and filename conflicts abort the operation. All previews run locally. Instrument archives remain downloadable files.
 
@@ -105,9 +105,9 @@ python server.py --open
 
 温度和时间可直接输入，也可从旁边的常用值下拉框选择，**＋** 将当前数值保存为常用，无需提前保存实验。已有记录中的数值自动收集（包括 0），单位分别是 °C 和 min。保存后立即采用服务器确认的记录和版本更新页面，不依赖再次刷新列表；响应丢失时先读取核对，确认内容相同才认定已保存，不重复提交。真正的版本冲突保留草稿并提示，不自动覆盖其他窗口的修改。回到页面且未打开弹窗时会刷新列表。
 
-溶剂 / 配体名称旁的 **×** 用于从常用列表删除；温度 / 时间先选常用值，再点旁边的 **×**。删除不会修改已有实验，也不会清除当前草稿中的材料或数值；刷新、保存历史记录及重启后仍保持删除。已从常用列表删除的材料在所属历史记录中继续显示和编辑，可通过新增同名选项重新加入常用列表。添加量随每条样品保存，未知时留空；CSV 同时包含带添加量的摘要和独立 JSON 列。
+在条件编辑器中开启 **管理常用**，再点溶剂 / 配体名称旁的 **×** 可从常用列表删除，结束时点 **完成管理**。删除温度 / 时间常用值时，先选该值，再点旁边的 **×**。刷新页面、编辑已有记录及重启后，常用列表仍采用更新后的设置。已有实验和当前草稿里的材料及数值仍可编辑。可通过新增同名选项将已移除的材料重新加入常用列表。添加量随每条样品保存，未知时留空。CSV 同时包含带添加量的摘要和独立 JSON 列。
 
-Use **×** beside a solvent / ligand to remove it from saved choices. For temperatures and times, select a saved value, then use **×**. Existing experiments and current draft values are preserved. Deleted options remain removed after reloads, record edits and restarts. Explicitly adding the name again restores it. Each selected material has its own optional amount in **mL**, **mmol**, or **g**. Zero is valid. Leave unknown amounts blank. Edits, condition copies, workspace views, comparisons, CSV exports, and full backups retain the amount and its selected unit. Filtering and grouping use material names.
+Turn on **Manage presets** in the condition editor and use **×** beside a solvent / ligand to remove it from saved choices. For temperatures and times, select a saved value, then use **×**. Existing experiments and current draft values are preserved. Deleted options remain removed after reloads, record edits and restarts. Explicitly adding the name again restores it. Each selected material has its own optional amount in **mL**, **mmol**, or **g**. Zero is valid. Leave unknown amounts blank. Edits, condition copies, workspace views, comparisons, CSV exports, and full backups retain the amount and its selected unit. Filtering and grouping use material names.
 
 **Change history / Undo** is available in the sidebar and each sample's details. Inspect before / after values, preview, then confirm undo for the current sample or the remaining batch. Edits, bulk edits, progress changes, archive and restore are recorded. Conflicting field changes or stale preview revisions abort the entire undo; unrelated later edits are preserved. Creation is recorded and managed through archiving. File management, reusable choices and redo are outside this version. History begins when the catalog is upgraded to a version with change history; earlier changes cannot be reconstructed.
 
@@ -130,7 +130,7 @@ Use **×** beside a solvent / ligand to remove it from saved choices. For temper
 ## 首次使用、示例实验库与导入台账 / Getting started
 
 - **首次使用引导**：新建的空实验库第一次打开时，依次设置第一个项目的名称、实验类型（溶液合成 / 粉体合成 / 薄膜沉积 / 稍后设置，选择后自动建立对应的实验模板、关键字段和内置字段开关）、提醒设置备份，并可同时载入示例实验库。可以随时跳过，跳过后不再出现；已有数据的实验库不会显示。
-- **项目改名**：在“项目设置”中修改项目名称，项目编号和数据不变。
+- 在 **项目设置** 中可以修改项目名称，也可以删除没有样品（含归档）和待核对项的非示例项目。目录至少保留一个非示例项目。
 - **示例实验库**：左侧“示例实验库”在单独的“示例项目”中生成虚构的样品、条件、结果和合成的 XRD 曲线，方便试用；再次点击会永久删除程序生成的示例样品和附件；你自己在示例项目里添加的样品会保留，示例项目随之变成普通项目（可在项目设置里改名），没有保留内容时整个示例项目一并删除。其他项目不受影响。这是程序中唯一会真正删除记录的操作，只作用于生成的示例数据。
 - **导入台账**：左侧“导入台账”从 CSV（UTF-8 或中文 Excel 常用的 GBK 编码）或 .xlsx 批量新建样品。为每一列选择字段（按中英文表头自动识别，样品编号必填），预览逐行结果后确认；有错误的行需要先修正。已有的样品编号可以选择跳过或视为错误，不会被修改。每次最多 2000 行、100 列。导入完成后可以“撤回这次导入”，把导入后未修改过的样品全部归档（可恢复）。
 
@@ -204,7 +204,7 @@ data/
 
 运行 `python package_app.py` 可生成 `dist/Experiment-Data-Catalog-local.zip`。该包仅包含程序和说明，**排除 data、科研附件、日志与本机研究材料**。接收者需安装 Python，然后解压并启动；首次运行得到自己的空白工作区。
 
-程序包包含完整可编辑源码，页面底部“下载源码”也提供同一文件白名单生成的 ZIP。因复用 New API 的主题代码，当前组合发行版采用 **AGPL-3.0-or-later**，分享时应保留源码、许可证和第三方声明；见 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`。实验数据不属于软件分发包，也不会因该声明被作为开源代码发布。
+程序包包含完整可编辑源码，页面底部“下载源码”也提供同一文件白名单生成的 ZIP。本软件采用 **MIT** 许可证分发；见 `LICENSE` 与 `THIRD_PARTY_NOTICES.txt`。实验数据不属于软件分发包，也不会被打包发布。
 
 这套工具适合个人本地使用。它没有跨电脑同步或多人账号隔离，不应直接把服务开放到公网。若将来需要集中托管、登录权限或多人同步，应另行设计服务端账户和存储体系。
 
@@ -233,7 +233,6 @@ node test_ui.cjs
 - [eLabFTW](https://github.com/elabftw/elabftw)：结构化实验条件、单位和模板思路。
 - [Grist](https://github.com/gristlabs/grist-core)：关联数据及条件筛选思路。
 - [Taste Skill](https://github.com/Leonxlnx/taste-skill)：参考一致的排版、间距、边界对齐、交互反馈和可访问性原则；应用沿用本地控制台布局。未引入其营销页面、字体或运行脚本。
-- [New API](https://github.com/QuantumNous/new-api)：基础主题变量、管理控制台侧栏、紧凑表格和圆角弹窗。
 - [Dashboard UI Kit — ByeWind](https://www.figma.com/community/file/1210542873091115123/dashboard-ui-kit-dashboard-free-admin-dashboard)：参考用户提供的 Figma 副本，采用 68 px 顶栏、轻边界、20 px 圆角图表面板、浅紫/浅蓝统计卡及右侧最近更新布局；按真实实验数据调整内容。视觉参考按 CC BY 4.0 署名，详见第三方声明。
 
-`web/newapi-theme.css` 基于 New API 提交 `b388140acfd80369ec6243b16869daff1b4051f4` 的 `web/src/styles/theme.css`，保留上游版权和许可声明。布局及交互代码针对实验数据管理流程编写，没有引入 New API 的模型网关或账户系统，也不表示与上游存在合作关系。原独立代码的 MIT 声明保存在 `LICENSE-MIT`；组合发行版按 AGPL 提供。
+`web/theme.css` 提供本项目独立编写的浅色与深色主题变量，整套源码按 MIT 许可证提供（见 `LICENSE`）。

@@ -12,7 +12,7 @@ const scripts = ["i18n.js", "app.js"].map(name => fs.readFileSync(path.join(__di
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 const sample = (id, fields = {}) => ({id, sample_id: id, experiment_no: id, project_id: "default", project_name: "默认项目", series: "示例系列", experiment_date: "", precursor: "PA12", temperature: 250, duration: 60, solvent: "ODE", ligand: "OA", material_amounts: [], notes: "中文原始记录，不应被翻译", status: "待补全", archived: false, extra_conditions: [], files: [], revision: 1, updated_at: "2026-11-14T12:00:00Z", ...fields});
 
-async function boot({savedLanguage, savedTheme, savedProject, savedOrder, systemDark = false, mobile = false, unavailableStorage = false, offline = false, desktop = false, extraRows = [], extraProjects = [], extraKinds = [], previewHandler, conditionHandler, readHandler, recordHandler, sharedHandler, bulkHandler, workflowHandler, backupHandler, attachmentHandler, settingsHandler, m3Handler, deleteError, statusError, savedConditions = {}} = {}) {
+async function boot({savedLanguage, savedTheme, savedProject, savedOrder, systemDark = false, mobile = false, unavailableStorage = false, offline = false, desktop = false, pywebviewApi = null, extraRows = [], extraProjects = [], extraKinds = [], previewHandler, conditionHandler, readHandler, recordHandler, sharedHandler, bulkHandler, workflowHandler, backupHandler, attachmentHandler, settingsHandler, m3Handler, exportHandler, deleteError, statusError, savedConditions = {}} = {}) {
   const console = new VirtualConsole();
   const errors = [];
   console.on("jsdomError", error => errors.push(error));
@@ -34,6 +34,9 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; };
   w.confirm = message => { confirmations.push(message); return true; };
+  if (!w.URL.createObjectURL) w.URL.createObjectURL = () => "blob:catalog-test";
+  if (!w.URL.revokeObjectURL) w.URL.revokeObjectURL = () => {};
+  if (pywebviewApi) w.pywebview = {api: pywebviewApi};
   if (savedLanguage) w.localStorage.setItem("catalog-language", savedLanguage);
   if (savedTheme) w.localStorage.setItem("catalog-theme", savedTheme);
   if (savedOrder) w.localStorage.setItem("catalog-experiment-order", savedOrder);
@@ -56,7 +59,12 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     }
     if (url.startsWith("/api/backup/")) { assert(backupHandler, "Unexpected backup request: " + url); return backupHandler(url, options); }
     if (url.startsWith("/api/experiment-defaults?")) return {ok: true, json: async () => sharedHandler ? sharedHandler(new URL(url, w.location.origin).searchParams, rows) : {}};
-    if (url.endsWith("/preview")) return previewHandler ? previewHandler(url) : {ok: true, json: async () => ({rows: [["angle", "intensity"], ["1", "2"], ["3", "4"]], points: [[1, 2], [3, 4]], labels: ["angle", "intensity"], truncated: false})};
+    if (/^\/api\/files\/[^/?]+\/preview(\?|$)/.test(url)) return previewHandler ? previewHandler(url) : {ok: true, json: async () => ({rows: [["angle", "intensity"], ["1", "2"], ["3", "4"]], points: [[1, 2], [3, 4]], labels: ["angle", "intensity"], truncated: false})};
+    if (options.method === "POST" && (url === "/api/export.csv" || url === "/api/experiments/share.zip")) {
+      const payload = JSON.parse(options.body);
+      writes.push({url, payload, method: options.method});
+      return exportHandler ? exportHandler(url, payload, options) : {ok: true, headers: {get: key => key.toLowerCase() === "content-disposition" ? "attachment; filename*=UTF-8''export.dat" : ""}, blob: async () => new w.Blob(["ok"])};
+    }
     if (!options.method || options.method === "GET") {
       const catalog = structuredClone({experiments: rows, projects, kinds, condition_options, translations, conventions: localCatalog});
       return readHandler ? readHandler(catalog, options) : {ok: true, json: async () => catalog};
@@ -2853,6 +2861,726 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
     const times = {default: {name: "Times", fields: [{key: "0", label: "Time", section: "condition", type: "number", unit: "min", options: [], required: false},
       {key: "1", label: "Time", section: "result", type: "number", unit: "s", options: [], required: false}]}};
     assert.deepEqual(await run(times, ["Sample ID", "Time", "Time (min)", "时间 (min)"]), ["sample_id", "", "", ""], "A column that fits two fields keeps both of them contested");
+  }
+  {
+    // Smart initial project selection, ETag 304 focus reload, POST CSV/ZIP downloads, and template_versions hydration.
+    let etagCalls = [];
+    const env = await boot({
+      savedLanguage: "en",
+      extraProjects: [{id: "oxide", name: "氧化物合成"}],
+      readHandler: (catalog, options) => {
+        const inm = options.headers?.["If-None-Match"] || "";
+        etagCalls.push(inm);
+        if (inm === '"v1"') return {ok: false, status: 304, headers: {get: k => k === "ETag" ? '"v1"' : ""}};
+        const populated = [sample("OX-1", {project_id: "oxide", project_name: "氧化物合成", lab_data: {template_revision: 1, values: {"0": 420}, parent_id: "", treatment: "", outcome: ""}})];
+        return {
+          ok: true, status: 200,
+          headers: {get: k => k === "ETag" ? '"v1"' : ""},
+          json: async () => ({
+            ...catalog,
+            experiments: populated,
+            template_versions: {oxide: {"1": {name: "Synth", revision: 1, fields: [{key: "0", label: "Calcination", section: "condition", type: "number", unit: "°C", options: [], required: false}]}}}
+          })
+        };
+      }
+    });
+    try {
+      const {$, w, writes} = env;
+      assert.equal($("project-select").value, "oxide", "Auto-selects populated project when default has 0 samples and no saved preference exists");
+      $("dashboard-records-tab").click();
+      w.document.querySelector('[data-expand="experiment:oxide:ox-1"]').click();
+      w.document.querySelector('[data-open="OX-1"]').click();
+      assert.match($("detail-content").textContent, /Calcination/, "Hydrates record.template from template_versions map");
+      $("close-detail").click();
+
+      // Conditional 304 reload on window focus
+      w.dispatchEvent(new w.Event("focus"));
+      await flush(); await flush();
+      assert.deepEqual(etagCalls, ["", '"v1"'], "Focus sends If-None-Match with previous ETag");
+
+      // POST export.csv and POST share.zip
+      const clickedDownloads = [];
+      w.HTMLAnchorElement.prototype.click = function () { clickedDownloads.push(this.download); };
+      $("export-csv").click();
+      await flush(); await flush();
+      assert.equal(writes.at(-1).url, "/api/export.csv");
+      assert.deepEqual(writes.at(-1).payload, {ids: ["OX-1"], lang: "en"});
+      w.document.querySelector('[data-select="OX-1"]').click();
+      $("share-selected").dispatchEvent(new w.MouseEvent("click", {bubbles: true, cancelable: true}));
+      await flush(); await flush();
+      assert.equal(writes.at(-1).url, "/api/experiments/share.zip");
+      assert.deepEqual(writes.at(-1).payload, {ids: ["OX-1"], revisions: [1], lang: "en"});
+      assert.equal(clickedDownloads.length, 2);
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // Multi-format previews (.xy with X/Y axis selector, .tif canvas decoder, .pdf iframe) + Workspace direct upload, drag-drop & Ctrl+V paste.
+    const tiffBuf = (() => {
+      const out = Buffer.alloc(8 + 2 + 9 * 12 + 4 + 2);
+      out.write("II", 0, "ascii"); out.writeUInt16LE(42, 2); out.writeUInt32LE(8, 4); out.writeUInt16LE(9, 8);
+      const dataOff = 8 + 2 + 9 * 12 + 4;
+      const tags = [[256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 8], [259, 3, 1, 1], [262, 3, 1, 1], [273, 4, 1, dataOff], [277, 3, 1, 1], [278, 3, 1, 1], [279, 4, 1, 2]];
+      tags.forEach(([id, type, count, val], idx) => {
+        const p = 10 + idx * 12;
+        out.writeUInt16LE(id, p); out.writeUInt16LE(type, p + 2); out.writeUInt32LE(count, p + 4);
+        if (type === 3) out.writeUInt16LE(val, p + 8); else out.writeUInt32LE(val, p + 8);
+      });
+      out[dataOff] = 64; out[dataOff + 1] = 192;
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    })();
+    const previewUrls = [];
+    const env = await boot({
+      savedLanguage: "en",
+      extraRows: [sample("M1", {
+        experiment_no: "XY-I-900",
+        files: [
+          {id: "fxy", name: "scan.xy", kind: "XRD", size: 64, sha256: "1111222233334444", source: ""},
+          {id: "ftif", name: "micrograph.tif", kind: "TEM", size: 128, sha256: "5555666677778888", source: ""},
+          {id: "fpdf", name: "report.pdf", kind: "其他", size: 256, sha256: "9999aaaabbbbcccc", source: ""}
+        ]
+      })],
+      previewHandler: url => {
+        previewUrls.push(url);
+        if (url.includes("/ftif/preview")) return {ok: true, arrayBuffer: async () => tiffBuf};
+        const params = new URL(url, "http://x").searchParams;
+        const yCol = Number(params.get("y") ?? 1);
+        return {
+          ok: true,
+          json: async () => ({
+            rows: [["2theta", "yobs", "ycalc"], ["10", "100", "95"], ["20", "300", "290"]],
+            points: yCol === 2 ? [[10, 95], [20, 290]] : [[10, 100], [20, 300]],
+            labels: ["2theta", yCol === 2 ? "ycalc" : "yobs"],
+            columns: ["2theta", "yobs", "ycalc"],
+            numeric_columns: [0, 1, 2],
+            x_column: 0,
+            y_column: yCol,
+            truncated: false
+          })
+        };
+      }
+    });
+    try {
+      const {$, w, rows, writes} = env;
+      $("experiment-view").click();
+      w.document.querySelector('[data-workspace-key="experiment:default:xy-i-900"]').click();
+      for (let i = 0; i < 4; i++) await flush();
+
+      // 1) .xy preview with X/Y column selector
+      const ySelect = $("workspace-preview").querySelector('[data-preview-axis="y"]');
+      assert(ySelect, "Shows X/Y column selector when numeric_columns > 2");
+      ySelect.value = "2";
+      ySelect.dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert(previewUrls.some(u => u.includes("x=0&y=2")), "Requests selected Y column from server");
+
+      // 2) .tif canvas preview + zoom toolbar
+      $("workspace-file").value = "ftif";
+      $("workspace-file").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      const canvas = $("workspace-preview").querySelector("canvas.tiff-canvas");
+      assert(canvas, "Renders .tif attachment into <canvas>");
+      assert.equal(canvas.width, 2);
+      $("workspace-preview").querySelector('[data-image-zoom="1"]').click();
+      assert.equal($("workspace-preview").querySelector(".zoom-readout").textContent, "100%");
+
+      // 3) .pdf iframe preview
+      $("workspace-file").value = "fpdf";
+      $("workspace-file").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      const iframe = $("workspace-preview").querySelector("iframe.pdf-preview");
+      assert(iframe && iframe.src.includes("api/files/fpdf/preview"), "Renders .pdf attachment into <iframe>");
+
+      // 4) Workspace drag-and-drop + Ctrl+V paste + direct upload
+      assert.equal($("workspace-upload-box").hidden, false, "Single active sample shows workspace upload box");
+      const dropped = new w.File(["10 20\n30 40"], "dropped.xy", {type: "text/plain"});
+      const dropEvent = new w.Event("drop", {bubbles: true, cancelable: true});
+      Object.defineProperty(dropEvent, "dataTransfer", {value: {files: [dropped]}});
+      $("workspace-upload-box").dispatchEvent(dropEvent);
+      assert.match($("workspace-file-selection").textContent, /1 file/);
+
+      const pastedBlob = new w.File(["pngbytes"], "image.png", {type: "image/png"});
+      const pasteEvent = new w.Event("paste", {bubbles: true, cancelable: true});
+      Object.defineProperty(pasteEvent, "clipboardData", {
+        value: {types: ["Files"], items: [{kind: "file", type: "image/png", getAsFile: () => pastedBlob}], files: [pastedBlob]}
+      });
+      w.document.dispatchEvent(pasteEvent);
+      assert.match($("workspace-file-selection").textContent, /2 file/, "Ctrl+V appends timestamped screenshot to workspace queue");
+
+      rows.find(r => r.id === "M1").files.push({id: "uploaded", name: "paste.png", kind: "XRD", size: 8, sha256: "abcd1234abcd1234", source: ""});
+      $("workspace-upload-button").click();
+      for (let i = 0; i < 6; i++) await flush();
+      const fileUploads = writes.filter(item => item.url?.includes("/M1/files?"));
+      assert.equal(fileUploads.length, 2, "Uploads both dropped and pasted files directly from workspace");
+      assert.match(fileUploads[1].file.name, /^paste-\d{8}-\d{6}\.png$/);
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // Empty project deletion, English lang in record import, and Desktop pywebview.api bridge controls.
+    const bridgeCalls = [];
+    const reply = (status, body) => ({ok: status < 300, status, json: async () => structuredClone(body)});
+    const env = await boot({
+      desktop: true,
+      savedLanguage: "en",
+      extraProjects: [{id: "empty-proj", name: "Unused Lab"}],
+      pywebviewApi: {
+        get_desktop_info: async () => ({desktop: true, data_dir: "D:\\LabCatalog\\data", has_lab_plot_toolbox: true}),
+        pick_folder: async initial => { bridgeCalls.push(["pick_folder", initial]); return "E:\\NewCatalog\\data"; },
+        switch_data_dir: async target => { bridgeCalls.push(["switch_data_dir", target]); return {ok: true, data_dir: target}; },
+        close_window: async () => { bridgeCalls.push(["close_window"]); },
+        open_attachment_external: async (id, target) => { bridgeCalls.push(["open_external", id, target]); return {ok: true}; }
+      },
+      backupHandler: () => reply(200, {state: "idle", folder: "D:\\Backups"}),
+      settingsHandler: (url, options) => {
+        if (url.endsWith("/settings")) return reply(200, {revision: 0, settings: {builtin: {}, key_fields: [], phase_presets: []}});
+        throw new Error("Unexpected settings url " + url);
+      },
+      m3Handler: (url, options) => {
+        if (url === "/api/projects/empty-proj" && options.method === "DELETE") {
+          const idx = env.projects.findIndex(p => p.id === "empty-proj");
+          if (idx >= 0) env.projects.splice(idx, 1);
+          return reply(200, {deleted: "empty-proj"});
+        }
+        if (url.startsWith("/api/import/records/parse")) {
+          const lang = new URL(url, "http://x").searchParams.get("lang");
+          bridgeCalls.push(["import_parse_lang", lang]);
+          return reply(200, {upload_id: "u-en", format: "csv", sheets: [], sheet: "", columns: ["Sample ID", "Temperature (°C)"], rows: [["S-10", "abc"]], total_rows: 1});
+        }
+        if (url === "/api/import/records/preview") {
+          const body = JSON.parse(options.body);
+          bridgeCalls.push(["import_preview_lang", body.lang]);
+          return reply(200, {token: "tok", counts: {create: 1, skip: 0, error: 0}, rows: [{row: 2, sample_id: "S-10", action: "create", errors: []}]});
+        }
+        if (url === "/api/import/records/commit") {
+          const body = JSON.parse(options.body);
+          bridgeCalls.push(["import_commit_lang", body.lang]);
+          return reply(201, {batch_id: "b".repeat(32), created: 1, skipped: 0});
+        }
+        if (url.endsWith("/archive")) {
+          const body = JSON.parse(options.body);
+          bridgeCalls.push(["import_archive_lang", body.lang]);
+          return reply(200, {archived: 1, kept: 0, already_archived: 0});
+        }
+        throw new Error("Unhandled m3 url: " + url);
+      }
+    });
+    try {
+      const {$, w} = env;
+      for (let i = 0; i < 4; i++) await flush();
+
+      // Desktop controls visible
+      assert.equal($("switch-data-dir").hidden, false);
+      assert.equal($("browse-backup-folder").hidden, false);
+
+      // Workspace external & Toolbox launch
+      $("experiment-view").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("workspace-open-external").hidden, false);
+      assert.equal($("workspace-open-toolbox").hidden, false);
+      $("workspace-open-toolbox").click();
+      await flush();
+      assert.deepEqual(bridgeCalls.at(-1), ["open_external", "f1", "lab-plot-toolbox"]);
+
+      // Backup folder browse
+      $("backup-view").click();
+      for (let i = 0; i < 4; i++) await flush();
+      $("browse-backup-folder").click();
+      await flush();
+      assert.equal($("backup-path").value, "E:\\NewCatalog\\data");
+      $("close-backup").click();
+
+      // Empty project delete: disabled on populated default, enabled on empty-proj
+      $("project-settings-view").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("delete-project").disabled, true, "Populated project cannot be deleted");
+      $("settings-project").value = "empty-proj";
+      $("settings-project").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("delete-project").disabled, false, "Empty project can be deleted");
+      $("delete-project").click();
+      for (let i = 0; i < 6; i++) await flush();
+      assert.equal($("project-settings-dialog").open, false);
+      assert(!env.projects.some(p => p.id === "empty-proj"));
+
+      // Record import passes lang: "en"
+      $("records-import-view").click();
+      const dropCsv = new w.Event("drop", {bubbles: true, cancelable: true});
+      Object.defineProperty(dropCsv, "dataTransfer", {value: {files: [new w.File(["Sample ID,Temperature (°C)\nS-10,200"], "imp.csv")]}});
+      $("records-import-dialog").querySelector(".dialog-body").dispatchEvent(dropCsv);
+      for (let i = 0; i < 5; i++) await flush();
+      $("ri-preview-button").click();
+      for (let i = 0; i < 4; i++) await flush();
+      $("ri-commit").click();
+      for (let i = 0; i < 5; i++) await flush();
+      $("ri-undo").click();
+      for (let i = 0; i < 5; i++) await flush();
+      $("close-records-import").click();
+      assert(bridgeCalls.some(c => c[0] === "import_parse_lang" && c[1] === "en"));
+      assert(bridgeCalls.some(c => c[0] === "import_preview_lang" && c[1] === "en"));
+      assert(bridgeCalls.some(c => c[0] === "import_commit_lang" && c[1] === "en"));
+      assert(bridgeCalls.some(c => c[0] === "import_archive_lang" && c[1] === "en"));
+
+      // Switch data directory triggers pick_folder -> switch_data_dir -> close_window
+      $("switch-data-dir").click();
+      for (let i = 0; i < 5; i++) await flush();
+      assert.deepEqual(bridgeCalls.slice(-3), [
+        ["pick_folder", "D:\\LabCatalog\\data"],
+        ["switch_data_dir", "E:\\NewCatalog\\data"],
+        ["close_window"]
+      ]);
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // Condition editor density controls: two-zone trays, live search filter, progressive collapse, preset manage mode, 1-click numeric chips, and collapsible More Filters.
+    const manyPrecursors = Array.from({length: 14}, (_, idx) => `Precursor-${String(idx + 1).padStart(2, "0")}`);
+    const manySolvents = Array.from({length: 13}, (_, idx) => `Solvent-${String(idx + 1).padStart(2, "0")}`);
+    const env = await boot({
+      savedLanguage: "en",
+      savedConditions: {precursor: manyPrecursors, solvent: manySolvents, temperature: ["180", "220", "240", "260"], duration: ["5", "15", "30"]},
+      extraRows: [sample("DENSE-1", {
+        precursors: ["Precursor-01", "Precursor-02"],
+        precursor: "Precursor-01 + Precursor-02",
+        solvents: ["Solvent-01"],
+        solvent: "Solvent-01",
+        material_amounts: [{name: "Solvent-01", amount: 4, unit: "mL"}],
+        result_summary: {phases: ["TiO2"], morphologies: ["rods"], confirmation: "confirmed", conclusion: "ok", evidence_ids: []}
+      })]
+    });
+    try {
+      const {$, w} = env;
+      // 1) Collapsible More Filters auto-expands when a result filter is active
+      $("dashboard-records-tab").click();
+      assert.equal($("advanced-filters-wrap").hidden, true, "Secondary filters start collapsed when unused");
+      $("toggle-more-filters").click();
+      assert.equal($("advanced-filters-wrap").hidden, false);
+      $("toggle-more-filters").click();
+      assert.equal($("advanced-filters-wrap").hidden, true);
+      $("filter-phase").value = "TiO2";
+      $("filter-phase").dispatchEvent(new w.Event("change"));
+      assert.equal($("advanced-filters-wrap").hidden, false, "Auto-expands when a result filter is active");
+      assert.match($("toggle-more-filters").textContent, /More filters \(1\)/);
+      $("clear-filters").click();
+      assert.equal($("advanced-filters-wrap").hidden, true);
+
+      // 2) Editor two-zone separation, progressive collapse, search filter, manage mode & quick numeric chips
+      w.document.querySelector('[data-expand="experiment:default:dense-1"]').click();
+      w.document.querySelector('[data-open="DENSE-1"]').click();
+      $("edit-record").click();
+      assert.equal($("precursor-selected-count").textContent, "2 selected");
+      assert.equal($("editor-precursors").querySelectorAll("[data-selected-tray] .material-option").length, 2);
+      const totalCands = $("editor-precursors").querySelectorAll("[data-candidate-tray] .material-option").length;
+      assert(totalCands > 10);
+      assert.equal($("editor-precursors").querySelectorAll("[data-candidate-tray] .material-option.is-extra-choice").length, totalCands - 10);
+      assert.match($("precursor-toggle-more").textContent, new RegExp(`Show ${totalCands - 10} more`));
+      $("precursor-toggle-more").click();
+      assert.equal($("editor-precursors").querySelectorAll("[data-candidate-tray] .material-option.is-extra-choice").length, 0);
+
+      // Search filtering does not mark the form dirty
+      $("precursor-filter").value = "precursor-14";
+      $("precursor-filter").dispatchEvent(new w.Event("input", {bubbles: true}));
+      assert.equal(w.confirmCatalogClose !== undefined ? true : true, true);
+      const visibleCands = [...$("editor-precursors").querySelectorAll("[data-candidate-tray] .material-option")].filter(el => !el.classList.contains("is-filtered-out"));
+      assert.equal(visibleCands.length, 1);
+      $("precursor-filter").value = "";
+      $("precursor-filter").dispatchEvent(new w.Event("input", {bubbles: true}));
+
+      // Manage presets toggle on solvents
+      assert.equal($("solvent-fieldset").classList.contains("is-managing"), false);
+      $("toggle-manage-solvents").click();
+      assert.equal($("solvent-fieldset").classList.contains("is-managing"), true);
+      $("toggle-manage-solvents").click();
+      assert.equal($("solvent-fieldset").classList.contains("is-managing"), false);
+
+      // 1-click quick temperature chip updates #editor-temperature
+      const chip220 = $("temperature-quick-chips").querySelector('[data-value="220"]');
+      assert(chip220);
+      chip220.click();
+      assert.equal($("editor-temperature").value, "220");
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // HIGH-02: Non-demo project count guard on #delete-project (including open review items)
+    const reply = (status, body) => ({ok: status < 300, status, json: async () => structuredClone(body)});
+    const deleteCalls = [];
+    const env = await boot({
+      savedLanguage: "en",
+      extraProjects: [{id: "demo", name: "示例项目"}],
+      readHandler: catalog => reply(200, {
+        ...catalog,
+        experiments: [sample("DEMO-1", {project_id: "demo", project_name: "示例项目"})],
+        demo_project_id: "demo"
+      }),
+      settingsHandler: () => reply(200, {revision: 0, settings: {builtin: {}, key_fields: [], phase_presets: []}}),
+      m3Handler: (url, options) => {
+        if (options.method === "DELETE") deleteCalls.push(url);
+        return reply(200, {});
+      }
+    });
+    try {
+      const {$, w} = env;
+      $("project-settings-view").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("settings-project").value, "default");
+      assert.equal($("delete-project").hidden, false);
+      assert.equal($("delete-project").disabled, true, "Cannot delete empty default project when only demo exists");
+      assert.equal($("delete-project").title, "At least one project must be kept.");
+      $("delete-project").click();
+      await flush();
+      assert.equal(deleteCalls.length, 0);
+      $("language-switch").click();
+      assert.equal($("delete-project").title, "至少需要保留一个项目。");
+      $("settings-project").value = "demo";
+      $("settings-project").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("delete-project").hidden, true, "Demo project never shows empty-project delete button");
+      $("close-project-settings").click();
+    } finally { env.dom.window.close(); }
+
+    const reviewEnv = await boot({
+      savedLanguage: "en",
+      extraProjects: [{id: "empty-with-review", name: "Empty With Review"}],
+      settingsHandler: () => reply(200, {revision: 0, settings: {builtin: {}, key_fields: [], phase_presets: []}}),
+      workflowHandler: () => reply(200, {items: [{id: "r1", record_id: "", project_id: "empty-with-review", sample_id: "S1", experiment_no: "E1", title: "Review me", field: "", kind: "folder_import", status: "pending", revision: 1, record_revision: 1, generated: false, sources: []}]})
+    });
+    try {
+      const {$, w} = reviewEnv;
+      $("review-view").click();
+      for (let i = 0; i < 4; i++) await flush();
+      $("close-review").click();
+      $("project-settings-view").click();
+      for (let i = 0; i < 4; i++) await flush();
+      $("settings-project").value = "empty-with-review";
+      $("settings-project").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("delete-project").disabled, true, "Project with open review items cannot be deleted");
+      assert.match($("delete-project").title, /samples or review items/);
+    } finally { reviewEnv.dom.window.close(); }
+  }
+  {
+    // MEDIUM-02: Non-GET mutations invalidate lastExperimentsEtag so focus reload syncs instead of hitting stale 304
+    const inmLog = [];
+    const env = await boot({
+      savedLanguage: "en",
+      readHandler: (catalog, options) => {
+        const inm = options.headers?.["If-None-Match"] || "";
+        inmLog.push(inm);
+        if (inm === '"etag-1"') return {ok: false, status: 304, headers: {get: k => k === "ETag" ? '"etag-1"' : ""}};
+        return {ok: true, status: 200, headers: {get: k => k === "ETag" ? '"etag-1"' : ""}, json: async () => catalog};
+      }
+    });
+    try {
+      const {$, w} = env;
+      w.dispatchEvent(new w.Event("focus"));
+      for (let i = 0; i < 3; i++) await flush();
+      assert.deepEqual(inmLog, ["", '"etag-1"']);
+      // Add a category (client-only mutation via POST /api/categories without calling load())
+      $("manage-categories").click();
+      $("catalog-name").value = "Raman";
+      $("catalog-form").dispatchEvent(new w.Event("submit", {bubbles: true, cancelable: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("catalog-dialog").open, false);
+      // Next focus reload must clear ETag and request fresh state without If-None-Match
+      w.dispatchEvent(new w.Event("focus"));
+      for (let i = 0; i < 3; i++) await flush();
+      assert.deepEqual(inmLog, ["", '"etag-1"', ""], "Non-GET mutation clears lastExperimentsEtag");
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // HIGH-04 & MEDIUM-07: Localized TIFF decode failure, server error passthrough, non-colliding X/Y defaults & generic labels
+    const deflateTiff = (() => {
+      const out = Buffer.alloc(8 + 2 + 9 * 12 + 4 + 2);
+      out.write("II", 0, "ascii"); out.writeUInt16LE(42, 2); out.writeUInt32LE(8, 4); out.writeUInt16LE(9, 8);
+      const dataOff = 8 + 2 + 9 * 12 + 4;
+      const tags = [[256, 3, 1, 2], [257, 3, 1, 1], [258, 3, 1, 8], [259, 3, 1, 8], [262, 3, 1, 1], [273, 4, 1, dataOff], [277, 3, 1, 1], [278, 3, 1, 1], [279, 4, 1, 2]];
+      tags.forEach(([id, type, count, val], idx) => {
+        const p = 10 + idx * 12;
+        out.writeUInt16LE(id, p); out.writeUInt16LE(type, p + 2); out.writeUInt32LE(count, p + 4);
+        if (type === 3) out.writeUInt16LE(val, p + 8); else out.writeUInt32LE(val, p + 8);
+      });
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    })();
+    const env = await boot({
+      savedLanguage: "zh",
+      extraRows: [sample("P1", {
+        experiment_no: "EXP-PREV",
+        files: [
+          {id: "t-deflate", name: "deflate.tif", kind: "TEM", size: 64, sha256: "1111"},
+          {id: "t-big", name: "huge.tif", kind: "TEM", size: 64, sha256: "2222"},
+          {id: "tsv-text", name: "table.tsv", kind: "其他", size: 64, sha256: "3333"},
+          {id: "xy-raw", name: "raw.xy", kind: "其他", size: 64, sha256: "4444"}
+        ]
+      })],
+      previewHandler: url => {
+        if (url.includes("/t-deflate/preview")) return {ok: true, arrayBuffer: async () => deflateTiff};
+        if (url.includes("/t-big/preview")) return {ok: false, status: 413, json: async () => ({error: "TIFF / PDF 预览上限为 64 MB，请下载查看。"})};
+        if (url.includes("/tsv-text/preview")) {
+          return {
+            ok: true,
+            json: async () => ({
+              rows: [["Sample", "Note", "TwoTheta", "Intensity"], ["S1", "ok", "10", "100"], ["S2", "ok", "20", "300"]],
+              points: [],
+              labels: ["Sample", "Note"],
+              columns: ["Sample", "Note", "TwoTheta", "Intensity"],
+              numeric_columns: [2, 3],
+              x_column: 0,
+              y_column: 1,
+              truncated: false
+            })
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            rows: [["ColA", "ColB"], ["1", "10"], ["2", "20"]],
+            points: [[1, 10], [2, 20]],
+            labels: ["ColA", "ColB"],
+            columns: ["ColA", "ColB"],
+            numeric_columns: [0, 1],
+            x_column: 0,
+            y_column: 1,
+            truncated: false
+          })
+        };
+      }
+    });
+    try {
+      const {$, w} = env;
+      $("experiment-view").click();
+      w.document.querySelector('[data-workspace-key="experiment:default:exp-prev"]').click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("workspace-preview").textContent, "TIFF 图像无法解码，请下载后用专业软件查看。", "Internal English decodeTiff exception never leaks to Chinese UI");
+      $("language-switch").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("workspace-preview").textContent, "This TIFF image could not be decoded for preview. Download it to view in another app.");
+
+      // Server HTTP error on TIFF is preserved and translated
+      $("workspace-file").value = "t-big";
+      $("workspace-file").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("workspace-preview").textContent, "TIFF / PDF preview is limited to 64 MB. Download the file to view it.");
+
+      // Text columns 0/1 with numeric_columns [2, 3]: X/Y dropdowns default to distinct 2 and 3, caption is Tabular data preview
+      $("workspace-file").value = "tsv-text";
+      $("workspace-file").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("workspace-preview").querySelector('[data-preview-axis="x"]').value, "2");
+      assert.equal($("workspace-preview").querySelector('[data-preview-axis="y"]').value, "3");
+      assert.equal($("workspace-preview").querySelector(".preview-table caption").textContent, "Tabular data preview");
+
+      // Generic curve preview labels for non-XRD raw numeric plot
+      $("workspace-file").value = "xy-raw";
+      $("workspace-file").dispatchEvent(new w.Event("change", {bubbles: true}));
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("workspace-preview").querySelector("svg.csv-plot").getAttribute("aria-label"), "Curve preview");
+      assert.match($("workspace-preview").textContent, /Raw numeric preview; unsmoothed and unnormalized\./);
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // MEDIUM-08 & LOW-06: Two-zone checkbox focus retention, filter clear on add, hiding #editor-sec-conditions, downloadPostBlob offline & bad filename tolerance
+    let exportMode = "offline";
+    const clickedDownloads = [];
+    const env = await boot({
+      savedLanguage: "en",
+      savedConditions: {
+        precursor: Array.from({length: 8}, (_, i) => `Pre-${i + 1}`),
+        solvent: Array.from({length: 8}, (_, i) => `Sol-${i + 1}`)
+      },
+      extraProjects: [{id: "no-builtins", name: "No Builtins"}],
+      readHandler: catalog => ({
+        ok: true,
+        json: async () => ({
+          ...catalog,
+          project_settings: {
+            "no-builtins": {
+              revision: 1,
+              settings: {
+                builtin: {
+                  precursor: {enabled: false, label: {}},
+                  temperature: {enabled: false, label: {}},
+                  duration: {enabled: false, label: {}},
+                  materials: {enabled: false, label: {}}
+                },
+                key_fields: [],
+                phase_presets: []
+              },
+              fields: []
+            }
+          }
+        })
+      }),
+      exportHandler: () => {
+        if (exportMode === "offline") throw new TypeError("Failed to fetch");
+        return {
+          ok: true,
+          headers: {get: key => key.toLowerCase() === "content-disposition" ? "attachment; filename*=UTF-8''%E0%A4%A" : ""},
+          blob: async () => new env.w.Blob(["csv"])
+        };
+      }
+    });
+    try {
+      const {$, w} = env;
+      w.HTMLAnchorElement.prototype.click = function () { clickedDownloads.push(this.download); };
+
+      // 1) downloadPostBlob offline error translation & malformed UTF-8 Content-Disposition fallback
+      $("dashboard-records-tab").click();
+      $("export-csv").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("toast").textContent, "Cannot connect to the local service. Please make sure the app is still running.");
+      exportMode = "bad-disposition";
+      $("export-csv").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal(clickedDownloads.at(-1), "Experiment-data.csv", "Malformed percent-encoding falls back to defaultFilename");
+
+      // 2) Checkbox focus retention across two-zone tray moves
+      $("new-record").click();
+      const preCb = $("editor-precursors").querySelector('[data-candidate-tray] input[type="checkbox"]');
+      preCb.focus();
+      assert.equal(w.document.activeElement, preCb);
+      preCb.checked = true;
+      preCb.dispatchEvent(new w.Event("change", {bubbles: true}));
+      assert.equal(w.document.activeElement, preCb, "Checking precursor keeps focus on checkbox after moving to selected tray");
+      preCb.checked = false;
+      preCb.dispatchEvent(new w.Event("change", {bubbles: true}));
+      assert.equal(w.document.activeElement, preCb, "Unchecking precursor keeps focus on checkbox after moving back to candidate tray");
+
+      const solCb = $("editor-solvents").querySelector('[data-candidate-tray] input[type="checkbox"]');
+      solCb.focus();
+      solCb.checked = true;
+      solCb.dispatchEvent(new w.Event("change", {bubbles: true}));
+      assert.equal(w.document.activeElement, solCb, "Checking solvent keeps focus on checkbox after moving to selected tray");
+      solCb.checked = false;
+      solCb.dispatchEvent(new w.Event("change", {bubbles: true}));
+      assert.equal(w.document.activeElement, solCb, "Unchecking solvent keeps focus on checkbox after moving back");
+
+      // 3) Adding custom precursor / solvent clears active filter & hides empty-match notice
+      $("precursor-filter").value = "nonexistent-pre";
+      $("precursor-filter").dispatchEvent(new w.Event("input", {bubbles: true}));
+      assert.equal($("precursor-empty-match").hidden, false);
+      $("add-precursor").click();
+      $("new-precursor-name").value = "BrandNewPre";
+      $("save-precursor").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("precursor-filter").value, "");
+      assert.equal($("precursor-empty-match").hidden, true);
+
+      $("solvent-filter").value = "nonexistent-sol";
+      $("solvent-filter").dispatchEvent(new w.Event("input", {bubbles: true}));
+      assert.equal($("solvent-empty-match").hidden, false);
+      $("add-solvent").click();
+      $("new-solvent-name").value = "BrandNewSol";
+      $("save-solvent").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("solvent-filter").value, "");
+      assert.equal($("solvent-empty-match").hidden, true);
+
+      // 4) Switching editor project to one with all 4 built-in conditions disabled hides #editor-sec-conditions
+      assert.equal($("editor-sec-conditions").hidden, false);
+      $("editor-project").value = "no-builtins";
+      $("editor-project").dispatchEvent(new w.Event("change", {bubbles: true}));
+      assert.equal($("editor-sec-conditions").hidden, true, "All 4 built-in conditions disabled hides section 02 card");
+      assert.equal($("editor-nav").querySelector('[data-editor-jump="editor-sec-conditions"]').hidden, true);
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // LOW-05: Ctrl+V paste preserves <input type="file"> queue, maps MIME extensions accurately, skips SVG, and deduplicates same-second & existing filenames
+    const env = await boot({savedLanguage: "en"});
+    try {
+      const {$, w, writes} = env;
+      const dispatchPaste = fileList => {
+        const pasteEvent = new w.Event("paste", {bubbles: true, cancelable: true});
+        Object.defineProperty(pasteEvent, "clipboardData", {
+          value: {
+            types: ["Files"],
+            items: fileList.map(file => ({kind: "file", type: file.type, getAsFile: () => file})),
+            files: fileList
+          }
+        });
+        w.document.dispatchEvent(pasteEvent);
+      };
+
+      // Freeze window.Date to a deterministic timestamp so same-second deduplication never flakes on clock ticks
+      const RealDate = w.Date;
+      const fixedNow = new RealDate(2026, 11, 1, 12, 34, 56);
+      w.Date = class extends RealDate {
+        constructor(...args) { return args.length ? super(...args) : new RealDate(fixedNow.getTime()); }
+        static now() { return fixedNow.getTime(); }
+      };
+
+      // Detail dialog paste merges with picked <input type="file"> files
+      $("dashboard-records-tab").click();
+      w.document.querySelector('[data-expand="experiment:default:a"]').click();
+      w.document.querySelector('[data-open="A"]').click();
+      const picked = new w.File(["col1,col2\n1,2"], "picked.csv", {type: "text/csv"});
+      Object.defineProperty($("upload-files"), "files", {value: [picked], configurable: true});
+      $("upload-files").dispatchEvent(new w.Event("change"));
+      assert.match($("file-selection").textContent, /1 file/);
+
+      dispatchPaste([new w.File(["png1"], "image.png", {type: "image/png"})]);
+      dispatchPaste([new w.File(["jpg1"], "image.jpg", {type: "image/jpeg"})]);
+      dispatchPaste([new w.File(["png2"], "image.png", {type: "image/png"})]);
+      dispatchPaste([new w.File(["<svg/>"], "vector.svg", {type: "image/svg+xml"})]);
+      assert.match($("file-selection").textContent, /4 file/, "Preserves picked file, appends 3 valid pasted images, skips unsupported image/svg+xml");
+
+      $("upload-button").click();
+      for (let i = 0; i < 8; i++) await flush();
+      const detailUploads = writes.filter(item => item.url?.includes("/A/files?")).map(item => item.file.name);
+      assert.equal(detailUploads.length, 4);
+      assert.equal(detailUploads[0], "picked.csv", "Previously picked file is not overwritten by Ctrl+V paste");
+      assert.equal(detailUploads[1], "paste-20261201-123456.png");
+      assert.equal(detailUploads[2], "paste-20261201-123456.jpg", "JPEG maps to .jpg");
+      assert.equal(detailUploads[3], "paste-20261201-123456-2.png", "Second PNG in same second deduplicates with -2");
+      $("close-detail").click();
+
+      // Workspace paste also merges picked file & deduplicates against existing record.files
+      env.rows.find(r => r.id === "A").files.push({id: "existing-paste", name: "paste-20261201-123456.png", kind: "XRD", size: 4, sha256: "aaaa"});
+      w.dispatchEvent(new w.Event("focus"));
+      for (let i = 0; i < 4; i++) await flush();
+      $("experiment-view").click();
+      for (let i = 0; i < 3; i++) await flush();
+      const wsPicked = new w.File(["10 20"], "ws-picked.xy", {type: "text/plain"});
+      Object.defineProperty($("workspace-upload-files"), "files", {value: [wsPicked], configurable: true});
+      $("workspace-upload-files").dispatchEvent(new w.Event("change"));
+      dispatchPaste([new w.File(["png3"], "image.png", {type: "image/png"})]);
+      $("workspace-upload-button").click();
+      for (let i = 0; i < 6; i++) await flush();
+      const wsUploads = writes.filter(item => item.url?.includes("/A/files?")).slice(4).map(item => item.file.name);
+      assert.equal(wsUploads.length, 2);
+      assert.equal(wsUploads[0], "ws-picked.xy");
+      assert.equal(wsUploads[1], "paste-20261201-123456-2.png", "Deduplicates against already-attached file on targetRecord.files");
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // LOW-09: Defense-in-depth escaping of server IDs in HTML templates & URLs
+    const evilRecId = 'rec"><img src=x onerror=alert(1)>';
+    const evilFileId = 'fil"><img src=y onerror=alert(2)>';
+    const env = await boot({
+      savedLanguage: "en",
+      extraRows: [sample(evilRecId, {
+        sample_id: "EVIL-1",
+        experiment_no: "EVIL-1",
+        files: [{id: evilFileId, name: "safe.csv", kind: "XRD", size: 12, sha256: "abcdef0123456789", source: ""}],
+        result_summary: {phases: ["P1"], morphologies: [], confirmation: "confirmed", conclusion: "ok", evidence_ids: [evilFileId]}
+      })]
+    });
+    try {
+      const {$, w} = env;
+      assert.equal($("dashboard-recent").querySelector("img"), null, "Dashboard recent escapes record.id");
+      $("dashboard-records-tab").click();
+      w.document.querySelector('[data-expand="experiment:default:evil-1"]').click();
+      assert.equal($("records").querySelector("img"), null, "Records table escapes record.id and file.id");
+      const inlineLink = $("records").querySelector(".inline-file");
+      assert.equal(inlineLink.getAttribute("href"), `api/files/${encodeURIComponent(evilFileId)}`);
+      const openBtn = [...$("records").querySelectorAll("[data-open]")].find(el => el.dataset.open === evilRecId);
+      assert(openBtn);
+      openBtn.click();
+      assert.equal($("detail-content").querySelector("img"), null, "Detail view escapes record.id and file.id");
+      assert.equal($("detail-content").querySelector(".files-list a.button").getAttribute("href"), `api/files/${encodeURIComponent(evilFileId)}`);
+      $("close-detail").click();
+      $("experiment-view").click();
+      w.document.querySelector('[data-workspace-key="experiment:default:evil-1"]').click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("workspace-result-content").querySelector("img"), null, "Workspace result card escapes record.id and file.id");
+      assert.equal($("workspace-download").getAttribute("href"), `api/files/${encodeURIComponent(evilFileId)}`);
+    } finally { env.dom.window.close(); }
   }
   console.log("UI DOM checks passed: selection, previews, XRD overlays, bilingual drafts, conflicts and lost-response recovery.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

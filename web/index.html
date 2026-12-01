@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff">
   <title>实验数据目录 · 实验管理</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%232f8ee5'/%3E%3Cpath d='M10 15h11l4 4h13v18H10z' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="newapi-theme.css">
+  <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="style.css">
   <script src="i18n.js" defer></script>
   <script src="app.js" defer></script>
@@ -67,7 +67,7 @@
       <button class="nav-item" id="trash-view"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg><span data-i18n="回收站">回收站</span><b id="trash-count">0</b></button>
       <button class="nav-item" id="backup-view"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="完整备份">完整备份</span><b id="backup-badge" class="backup-badge" hidden>!</b></button>
     </nav>
-    <div class="sidebar-bottom"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg><div><strong data-i18n="本地工作区">本地工作区</strong><small data-i18n="数据由你自己保管">数据由你自己保管</small></div></div>
+    <div class="sidebar-bottom"><svg class="icon" aria-hidden="true"><use href="#i-monitor"/></svg><div class="sidebar-bottom-meta"><strong data-i18n="本地工作区">本地工作区</strong><small id="sidebar-data-note" data-i18n="数据由你自己保管">数据由你自己保管</small><button type="button" id="switch-data-dir" class="quiet sidebar-switch-dir" hidden data-i18n="切换数据目录…">切换数据目录…</button></div></div>
   </aside>
   <main id="main-content" tabindex="-1">
     <div class="page">
@@ -99,16 +99,18 @@
           <label><span data-i18n="溶剂 / 配体">溶剂 / 配体</span><select id="filter-solvent"><option value="" data-i18n="全部溶剂 / 配体">全部溶剂 / 配体</option></select></label>
           <fieldset><legend data-i18n="温度 / °C">温度 / °C</legend><div class="range"><input id="temp-min" type="number" step="any" placeholder="最低 °C" data-i18n-placeholder="最低 °C" aria-label="最低温度" data-i18n-aria-label="最低温度"><span>–</span><input id="temp-max" type="number" step="any" placeholder="最高 °C" data-i18n-placeholder="最高 °C" aria-label="最高温度" data-i18n-aria-label="最高温度"></div></fieldset>
           <fieldset><legend data-i18n="反应 / 取样时间 · min">反应 / 取样时间 · min</legend><div class="range"><input id="time-min" type="number" min="0" step="any" placeholder="最短 min" data-i18n-placeholder="最短 min" aria-label="最短时间" data-i18n-aria-label="最短时间"><span>–</span><input id="time-max" type="number" min="0" step="any" placeholder="最长 min" data-i18n-placeholder="最长 min" aria-label="最长时间" data-i18n-aria-label="最长时间"></div></fieldset>
-          <button id="clear-filters" class="quiet reset" data-i18n="重置">重置</button>
+          <div class="filter-tail-actions"><button type="button" id="toggle-more-filters" class="quiet more-filters-btn" aria-expanded="false" aria-controls="advanced-filters-wrap" data-i18n="更多筛选">更多筛选</button><button id="clear-filters" class="quiet reset" data-i18n="重置">重置</button></div>
         </div>
-        <div id="key-filters" class="filters key-filters" role="group" aria-label="关键字段筛选" data-i18n-aria-label="关键字段筛选" hidden></div>
+        <div id="advanced-filters-wrap" class="advanced-filters-wrap" hidden>
+          <div id="key-filters" class="filters key-filters" role="group" aria-label="关键字段筛选" data-i18n-aria-label="关键字段筛选" hidden></div>
+          <div class="result-filters" role="group" aria-label="结果筛选" data-i18n-aria-label="结果筛选">
+            <span class="result-filter-label" data-i18n="实验结果">实验结果</span>
+            <label><span class="sr-only" data-i18n="物相">物相</span><select id="filter-phase"><option value="" data-i18n="全部物相">全部物相</option></select></label>
+            <label><span class="sr-only" data-i18n="形貌">形貌</span><select id="filter-morphology"><option value="" data-i18n="全部形貌">全部形貌</option></select></label>
+            <label><span class="sr-only" data-i18n="表征结果状态">表征结果状态</span><select id="filter-outcome"><option value="" data-i18n="全部表征结果">全部表征结果</option><option value="not_measured" data-i18n="未测量">未测量</option><option value="measurement_failed" data-i18n="测量失败">测量失败</option><option value="no_target" data-i18n="未获得目标结果">未获得目标结果</option><option value="measured" data-i18n="已测量">已测量</option></select></label><label><span class="sr-only" data-i18n="结果确认">结果确认</span><select id="filter-result-confirmation"><option value="" data-i18n="全部确认状态">全部确认状态</option><option value="unrecorded" data-i18n="尚未记录结果">尚未记录结果</option><option value="pending" data-i18n="待确认">待确认</option><option value="confirmed" data-i18n="已确认">已确认</option></select></label>
+          </div>
+        </div>
         <p id="filter-error" class="inline-error" role="alert" hidden></p>
-        <div class="result-filters" role="group" aria-label="结果筛选" data-i18n-aria-label="结果筛选">
-          <span class="result-filter-label" data-i18n="实验结果">实验结果</span>
-          <label><span class="sr-only" data-i18n="物相">物相</span><select id="filter-phase"><option value="" data-i18n="全部物相">全部物相</option></select></label>
-          <label><span class="sr-only" data-i18n="形貌">形貌</span><select id="filter-morphology"><option value="" data-i18n="全部形貌">全部形貌</option></select></label>
-          <label><span class="sr-only" data-i18n="表征结果状态">表征结果状态</span><select id="filter-outcome"><option value="" data-i18n="全部表征结果">全部表征结果</option><option value="not_measured" data-i18n="未测量">未测量</option><option value="measurement_failed" data-i18n="测量失败">测量失败</option><option value="no_target" data-i18n="未获得目标结果">未获得目标结果</option><option value="measured" data-i18n="已测量">已测量</option></select></label><label><span class="sr-only" data-i18n="结果确认">结果确认</span><select id="filter-result-confirmation"><option value="" data-i18n="全部确认状态">全部确认状态</option><option value="unrecorded" data-i18n="尚未记录结果">尚未记录结果</option><option value="pending" data-i18n="待确认">待确认</option><option value="confirmed" data-i18n="已确认">已确认</option></select></label>
-        </div>
         <div id="chart-filter" class="chart-filter" hidden><span id="chart-filter-label"></span><button id="clear-chart-filter" class="quiet" data-i18n="清除此条件">清除此条件</button></div>
         <div class="list-bar"><span id="result-count" aria-live="polite" data-i18n="正在读取实验记录…">正在读取实验记录…</span><div><span id="selection-count"></span><button id="select-visible" class="quiet" data-i18n="全选筛选样品">全选筛选样品</button><button id="clear-selection" class="quiet" hidden data-i18n="清空选择">清空选择</button><button id="bulk-edit" disabled data-i18n="批量编辑">批量编辑</button><a id="share-selected" class="button" hidden target="_blank" rel="noopener" data-i18n="导出所选实验包">导出所选实验包</a><button id="compare" disabled data-i18n="对比条件">对比条件</button></div></div>
         <div class="table-scroll catalog-table-scroll"><table class="records-table"><thead><tr><th class="check-cell"><span class="sr-only" data-i18n="选择实验">选择实验</span></th><th data-i18n="实验编号 / 样品">实验编号 / 样品</th><th class="col-precursor" data-i18n="前驱体">前驱体</th><th class="col-temperature"><span data-i18n="温度">温度</span> <small>°C</small></th><th class="col-duration"><span data-i18n="时间">时间</span> <small>min</small></th><th class="col-materials" data-i18n="溶剂 / 配体">溶剂 / 配体</th><th data-i18n="数据附件">数据附件</th><th data-i18n="记录状态">记录状态</th><th><span class="sr-only" data-i18n="打开详情">打开详情</span></th></tr></thead><tbody id="records"></tbody></table></div>
@@ -142,7 +144,7 @@
                 <div id="workspace-kinds" class="workspace-tabs" role="group" data-i18n-aria-label="数据类型"></div>
                 <div class="workspace-data-body">
                   <section class="workspace-results"><div class="workspace-section-heading"><h3 data-i18n="结果摘要">结果摘要</h3><button type="button" id="workspace-edit-results" class="quiet" data-i18n="编辑结果">编辑结果</button></div><div id="workspace-result-content"></div></section>
-                  <div class="workspace-file-bar"><label><span data-i18n="数据附件">数据附件</span><select id="workspace-file"></select></label><a id="workspace-download" class="button" download><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="下载">下载</span></a></div>
+                  <div class="workspace-file-bar"><label><span data-i18n="数据附件">数据附件</span><select id="workspace-file"></select></label><div class="workspace-file-actions"><button type="button" id="workspace-open-external" hidden data-i18n="外部打开" data-i18n-title="在默认程序中打开只读副本" title="在默认程序中打开只读副本">外部打开</button><button type="button" id="workspace-open-toolbox" hidden data-i18n="在 Lab Plot Toolbox 中打开">在 Lab Plot Toolbox 中打开</button><a id="workspace-download" class="button" download><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="下载">下载</span></a></div></div>
                   <h3 id="workspace-preview-heading" class="workspace-preview-heading" data-i18n="数据预览">数据预览</h3>
                   <div id="preview-phase-picker" hidden>
                     <div class="preview-phase-heading"><h4 id="preview-phase-label"></h4><button type="button" id="preview-edit-result" class="quiet" data-i18n="编辑结果">编辑结果</button></div>
@@ -152,6 +154,12 @@
                   </div>
                   <div id="workspace-preview" class="workspace-preview" aria-labelledby="workspace-preview-heading" aria-live="polite"></div>
                   <p id="workspace-file-meta" class="field-help"></p>
+                  <section id="workspace-upload-section" class="workspace-upload-section">
+                    <div id="workspace-upload-box" class="upload-box"><div><label for="workspace-upload-kind" data-i18n="数据类别">数据类别</label><div class="select-with-action"><select id="workspace-upload-kind"></select><button type="button" id="add-workspace-upload-kind" class="icon-button" aria-label="新增类别" data-i18n-aria-label="新增类别" title="新增类别" data-i18n-title="新增类别"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button></div></div><div class="file-picker"><button type="button" id="workspace-choose-files" data-i18n="选择文件">选择文件</button><span id="workspace-file-selection"></span><input id="workspace-upload-files" type="file" multiple hidden></div><button type="button" id="workspace-upload-button" class="primary" data-i18n="添加文件">添加文件</button></div>
+                    <p id="workspace-upload-hint" class="field-help" data-i18n="将文件拖放到此处，或按 Ctrl+V 粘贴截图">将文件拖放到此处，或按 Ctrl+V 粘贴截图</p>
+                    <p id="workspace-upload-multi-hint" class="field-help" hidden data-i18n="选择单个未归档样品后，可在此直接上传、拖入或 Ctrl+V 粘贴附件。">选择单个未归档样品后，可在此直接上传、拖入或 Ctrl+V 粘贴附件。</p>
+                    <p id="workspace-upload-error" class="inline-error" role="alert" hidden></p>
+                  </section>
                   <section class="workspace-notes"><h3 data-i18n="实验观察与备注">实验观察与备注</h3><div id="workspace-notes"></div></section>
                 </div>
               </section>
@@ -159,15 +167,22 @@
           </div>
         </div>
       </section>
-      <footer class="page-footer"><span><span data-i18n="实验数据目录">实验数据目录</span> <span class="footer-separator">·</span><span data-i18n="界面基于">界面基于</span> <a href="https://github.com/QuantumNous/new-api" target="_blank" rel="noreferrer">New API</a> <span class="footer-separator">·</span><a href="notices.txt" target="_blank" rel="noreferrer">AGPL-3.0</a> <span class="footer-separator">·</span><a href="api/source.zip" data-i18n="下载源码">下载源码</a></span><span id="sync-state" role="status" data-i18n="读取中">读取中</span></footer>
+      <footer class="page-footer"><span><span data-i18n="实验数据目录">实验数据目录</span> <span class="footer-separator">·</span><a href="license.txt" target="_blank" rel="noreferrer">MIT</a> <span class="footer-separator">·</span><a href="notices.txt" target="_blank" rel="noreferrer" data-i18n="开源声明">开源声明</a> <span class="footer-separator">·</span><a href="api/source.zip" data-i18n="下载源码">下载源码</a></span><span id="sync-state" role="status" data-i18n="读取中">读取中</span></footer>
     </div>
   </main>
   <dialog id="editor" class="editor-dialog" aria-labelledby="editor-title">
     <form id="record-form">
       <div class="dialog-header"><div><h2 id="editor-title" data-i18n="新建实验">新建实验</h2><p class="dialog-subtitle" data-i18n="保存条件，关联实验数据。">保存条件，关联实验数据。</p></div><button type="button" class="icon-button" id="close-editor" aria-label="关闭编辑" data-i18n-aria-label="关闭编辑">×</button></div>
       <div class="dialog-body">
+        <nav id="editor-nav" class="editor-nav" aria-label="快速跳转" data-i18n-aria-label="快速跳转">
+          <button type="button" data-editor-jump="editor-sec-basic"><span class="section-dot">01</span><span data-i18n="基本信息">基本信息</span></button>
+          <button type="button" data-editor-jump="editor-sec-conditions"><span class="section-dot">02</span><span data-i18n="实验条件">实验条件</span></button>
+          <button type="button" data-editor-jump="editor-sec-extra"><span class="section-dot">03</span><span data-i18n="自定义条件">自定义条件</span></button>
+          <button type="button" data-editor-jump="editor-results"><span class="section-dot">04</span><span data-i18n="结果摘要">结果摘要</span></button>
+          <button type="button" data-editor-jump="editor-sec-notes"><span class="section-dot">05</span><span data-i18n="备注">备注</span></button>
+        </nav>
         <p class="form-hint" data-i18n="样品编号必填。未知条件请留空，后续可随时补全。">样品编号必填。未知条件请留空，后续可随时补全。</p>
-        <section class="form-section"><h3><span class="section-number">01</span><span data-i18n="基本信息">基本信息</span></h3><div class="form-grid">
+        <section class="form-section" id="editor-sec-basic"><h3><span class="section-number">01</span><span data-i18n="基本信息">基本信息</span></h3><div class="form-grid">
           <div class="span-two"><label for="editor-project" data-i18n="所属项目">所属项目</label><div class="select-with-action"><select id="editor-project" name="project_id" required></select><button type="button" id="editor-add-project" data-i18n="新建项目">新建项目</button></div></div>
           <label><span data-i18n="样品编号">样品编号</span> <b class="required">*</b><input name="sample_id" required maxlength="120" placeholder="例如 XY-III-363-05" data-i18n-placeholder="例如 XY-III-363-05" autocomplete="off"></label>
           <label><span data-i18n="实验编号">实验编号</span><input name="experiment_no" maxlength="120" placeholder="留空时按样品编号识别" data-i18n-placeholder="留空时按样品编号识别" aria-describedby="experiment-number-help"></label>
@@ -175,18 +190,43 @@
           <label><span data-i18n="实验日期">实验日期</span><input name="experiment_date" type="text" maxlength="10" placeholder="年-月-日" data-i18n-placeholder="年-月-日" autocomplete="off"></label>
           <label><span data-i18n="记录状态">记录状态</span><select name="status"><option value="待补全" data-i18n="待补全">待补全</option><option value="已记录" data-i18n="已记录">已记录</option><option value="待表征" data-i18n="待表征">待表征</option><option value="已完成" data-i18n="已完成">已完成</option></select></label>
         </div><p id="experiment-number-help" class="field-help" data-i18n="同一实验使用相同编号，如 XY-III-352。可手动修改归属；样品编号和附件保持原样。">同一实验使用相同编号，如 XY-III-352。可手动修改归属；样品编号和附件保持原样。</p></section>
-        <section class="form-section"><h3><span class="section-number">02</span><span data-i18n="实验条件">实验条件</span></h3><p id="editor-inherited-conditions" class="field-help" role="status" hidden></p><div class="form-grid">
-          <fieldset class="solvent-field span-two">
+        <section class="form-section" id="editor-sec-conditions"><h3><span class="section-number">02</span><span data-i18n="实验条件">实验条件</span></h3><p id="editor-inherited-conditions" class="field-help" role="status" hidden></p><div class="form-grid">
+          <fieldset class="solvent-field condition-picker span-two" id="precursor-fieldset">
             <legend data-i18n="前驱体（可多选）">前驱体（可多选）</legend>
-            <input id="editor-precursor" name="precursor" type="hidden">
-            <div id="editor-precursors" class="solvent-choices"></div>
-            <button type="button" id="add-precursor" aria-controls="new-precursor-panel" aria-expanded="false" data-i18n="新增前驱体">新增前驱体</button>
+            <div class="condition-picker-bar">
+              <span id="precursor-selected-count" class="choice-count-badge"></span>
+              <div class="condition-picker-tools">
+                <input id="precursor-filter" type="search" class="choice-filter-input" placeholder="筛选选项…" data-i18n-placeholder="筛选选项…" aria-label="筛选选项…" data-i18n-aria-label="筛选选项…" autocomplete="off">
+                <button type="button" id="add-precursor" class="choice-tool-btn" aria-controls="new-precursor-panel" aria-expanded="false" data-i18n="新增前驱体">新增前驱体</button>
+              </div>
+            </div>
             <div id="new-precursor-panel" class="new-solvent-panel" hidden><label for="new-precursor-name" data-i18n="前驱体名称">前驱体名称</label><div class="select-with-action"><input id="new-precursor-name" maxlength="250" autocomplete="off" placeholder="例如 金属盐" data-i18n-placeholder="例如 金属盐"><button type="button" id="save-precursor" class="primary" data-i18n="添加并选择">添加并选择</button><button type="button" id="cancel-precursor" class="quiet" data-i18n="取消">取消</button></div></div>
             <p id="precursor-error" class="inline-error" role="alert" hidden></p>
+            <input id="editor-precursor" name="precursor" type="hidden">
+            <div id="editor-precursors" class="solvent-choices"></div>
+            <p id="precursor-empty-match" class="field-help" hidden data-i18n="没有匹配的选项，可点击右侧按钮新增。">没有匹配的选项，可点击右侧按钮新增。</p>
+            <button type="button" id="precursor-toggle-more" class="quiet choice-more-btn" hidden></button>
           </fieldset>
-          <div><label for="editor-temperature" data-i18n="温度 / °C">温度 / °C</label><div class="numeric-condition"><input id="editor-temperature" name="temperature" type="number" min="-273.15" max="2500" step="any" placeholder="尚未记录" data-i18n-placeholder="尚未记录"><select id="temperature-presets" data-i18n-aria-label="选择常用温度"></select><button type="button" id="save-temperature-option" data-i18n-aria-label="添加当前温度为常用" data-i18n-title="添加当前温度为常用"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button><button type="button" id="delete-temperature-option" class="remove-preset" data-i18n-aria-label="删除所选常用温度" data-i18n-title="删除所选常用温度" disabled>×</button></div><p id="temperature-error" class="inline-error" role="alert" hidden></p></div>
-          <div><label for="editor-duration" data-i18n="反应 / 取样时间 · min">反应 / 取样时间 · min</label><div class="numeric-condition"><input id="editor-duration" name="duration" type="number" min="0" max="100000" step="any" placeholder="尚未记录" data-i18n-placeholder="尚未记录"><select id="duration-presets" data-i18n-aria-label="选择常用时间"></select><button type="button" id="save-duration-option" data-i18n-aria-label="添加当前时间为常用" data-i18n-title="添加当前时间为常用"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button><button type="button" id="delete-duration-option" class="remove-preset" data-i18n-aria-label="删除所选常用时间" data-i18n-title="删除所选常用时间" disabled>×</button></div><p id="duration-error" class="inline-error" role="alert" hidden></p></div>
-          <fieldset class="solvent-field span-two"><legend data-i18n="溶剂 / 配体（可多选）">溶剂 / 配体（可多选）</legend><input id="editor-solvent" name="solvent" type="hidden"><div id="editor-solvents" class="solvent-choices"></div><p class="field-help" data-i18n="勾选后可填写添加量，单位为 mL、mmol 或 g。未知时留空。">勾选后可填写添加量，单位为 mL、mmol 或 g。未知时留空。</p><button type="button" id="add-solvent" aria-controls="new-solvent-panel" aria-expanded="false" data-i18n="新增溶剂 / 配体">新增溶剂 / 配体</button><div id="new-solvent-panel" class="new-solvent-panel" hidden><label for="new-solvent-name" data-i18n="溶剂 / 配体名称">溶剂 / 配体名称</label><div class="select-with-action"><input id="new-solvent-name" maxlength="250" autocomplete="off" data-i18n-placeholder="例如 ODE"><button type="button" id="save-solvent" class="primary" data-i18n="添加并选择">添加并选择</button><button type="button" id="cancel-solvent" class="quiet" data-i18n="取消">取消</button></div></div><p id="solvent-error" class="inline-error" role="alert" hidden></p></fieldset>
+          <div class="numeric-field-card"><label for="editor-temperature" data-i18n="温度 / °C">温度 / °C</label><div class="numeric-condition"><input id="editor-temperature" name="temperature" type="number" min="-273.15" max="2500" step="any" placeholder="尚未记录" data-i18n-placeholder="尚未记录"><select id="temperature-presets" data-i18n-aria-label="选择常用温度"></select><button type="button" id="save-temperature-option" data-i18n-aria-label="添加当前温度为常用" data-i18n-title="添加当前温度为常用"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button><button type="button" id="delete-temperature-option" class="remove-preset" data-i18n-aria-label="删除所选常用温度" data-i18n-title="删除所选常用温度" disabled>×</button></div><div id="temperature-quick-chips" class="numeric-quick-chips"></div><p id="temperature-error" class="inline-error" role="alert" hidden></p></div>
+          <div class="numeric-field-card"><label for="editor-duration" data-i18n="反应 / 取样时间 · min">反应 / 取样时间 · min</label><div class="numeric-condition"><input id="editor-duration" name="duration" type="number" min="0" max="100000" step="any" placeholder="尚未记录" data-i18n-placeholder="尚未记录"><select id="duration-presets" data-i18n-aria-label="选择常用时间"></select><button type="button" id="save-duration-option" data-i18n-aria-label="添加当前时间为常用" data-i18n-title="添加当前时间为常用"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button><button type="button" id="delete-duration-option" class="remove-preset" data-i18n-aria-label="删除所选常用时间" data-i18n-title="删除所选常用时间" disabled>×</button></div><div id="duration-quick-chips" class="numeric-quick-chips"></div><p id="duration-error" class="inline-error" role="alert" hidden></p></div>
+          <fieldset class="solvent-field condition-picker span-two" id="solvent-fieldset">
+            <legend data-i18n="溶剂 / 配体（可多选）">溶剂 / 配体（可多选）</legend>
+            <div class="condition-picker-bar">
+              <span id="solvent-selected-count" class="choice-count-badge"></span>
+              <div class="condition-picker-tools">
+                <input id="solvent-filter" type="search" class="choice-filter-input" placeholder="筛选选项…" data-i18n-placeholder="筛选选项…" aria-label="筛选选项…" data-i18n-aria-label="筛选选项…" autocomplete="off">
+                <button type="button" id="toggle-manage-solvents" class="quiet choice-tool-btn" aria-pressed="false" data-i18n="管理常用">管理常用</button>
+                <button type="button" id="add-solvent" class="choice-tool-btn" aria-controls="new-solvent-panel" aria-expanded="false" data-i18n="新增溶剂 / 配体">新增溶剂 / 配体</button>
+              </div>
+            </div>
+            <div id="new-solvent-panel" class="new-solvent-panel" hidden><label for="new-solvent-name" data-i18n="溶剂 / 配体名称">溶剂 / 配体名称</label><div class="select-with-action"><input id="new-solvent-name" maxlength="250" autocomplete="off" data-i18n-placeholder="例如 ODE"><button type="button" id="save-solvent" class="primary" data-i18n="添加并选择">添加并选择</button><button type="button" id="cancel-solvent" class="quiet" data-i18n="取消">取消</button></div></div>
+            <p id="solvent-error" class="inline-error" role="alert" hidden></p>
+            <input id="editor-solvent" name="solvent" type="hidden">
+            <div id="editor-solvents" class="solvent-choices"></div>
+            <p id="solvent-empty-match" class="field-help" hidden data-i18n="没有匹配的选项，可点击右侧按钮新增。">没有匹配的选项，可点击右侧按钮新增。</p>
+            <button type="button" id="solvent-toggle-more" class="quiet choice-more-btn" hidden></button>
+            <p class="field-help" data-i18n="勾选后可填写添加量，单位为 mL、mmol 或 g。未知时留空。">勾选后可填写添加量，单位为 mL、mmol 或 g。未知时留空。</p>
+          </fieldset>
         </div><p class="field-help" data-i18n="常用条件保存在本机，供所有项目复用；× 仅从常用列表删除，不修改已有实验。">常用条件保存在本机，供所有项目复用；× 仅从常用列表删除，不修改已有实验。</p><p class="field-help" data-i18n="取样时间以反应开始为零点；加料时刻可另加自定义条件。">取样时间以反应开始为零点；加料时刻可另加自定义条件。</p>
           <div id="editor-shared-conditions" hidden>
             <label class="lab-check"><input id="editor-share-conditions" type="checkbox" aria-describedby="shared-conditions-help"><span data-i18n="设为本实验的共用条件">设为本实验的共用条件</span></label>
@@ -199,7 +239,7 @@
           <label><span data-i18n="来源样品">来源样品</span><select id="editor-parent"></select></label>
           <label><span data-i18n="处理步骤">处理步骤</span><input id="editor-treatment" maxlength="250" data-i18n-placeholder="例如 分样后退火"></label>
         </div></section>
-        <section class="form-section"><div class="section-heading"><h3><span class="section-number">03</span><span data-i18n="自定义条件">自定义条件</span></h3><button type="button" class="quiet" id="add-condition"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="添加条件">添加条件</span></button></div><div id="extra-conditions"></div><p class="field-help" data-i18n="可记录用量、摩尔比、加料顺序、气氛或升温速率。">可记录用量、摩尔比、加料顺序、气氛或升温速率。</p></section>
+        <section class="form-section" id="editor-sec-extra"><div class="section-heading"><h3><span class="section-number">03</span><span data-i18n="自定义条件">自定义条件</span></h3><button type="button" class="quiet" id="add-condition"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="添加条件">添加条件</span></button></div><div id="extra-conditions"></div><p class="field-help" data-i18n="可记录用量、摩尔比、加料顺序、气氛或升温速率。">可记录用量、摩尔比、加料顺序、气氛或升温速率。</p></section>
         <section class="form-section" id="editor-results"><h3><span class="section-number">04</span><span data-i18n="结果摘要">结果摘要</span></h3>
           <p class="field-help" data-i18n="按样品记录结果；多个物相可分别添加。结论由你确认，与实验进度分开。">按样品记录结果；多个物相可分别添加。结论由你确认，与实验进度分开。</p>
           <div class="form-grid">
@@ -214,7 +254,7 @@
           <p class="field-help" data-i18n="点击物相标签可选择或取消，也可输入自定义标签。新样品保存并上传附件后，可在这里关联证据。">点击物相标签可选择或取消，也可输入自定义标签。新样品保存并上传附件后，可在这里关联证据。</p>
           <p id="result-error" class="inline-error" role="alert" hidden></p>
         </section>
-        <section class="form-section"><h3><span class="section-number">05</span><span data-i18n="实验观察与备注">实验观察与备注</span></h3><div id="editor-notes-preview" class="notes" hidden></div><p id="editor-notes-help" class="field-help" data-i18n="英文预览；展开下方原文可编辑。" hidden>英文预览；展开下方原文可编辑。</p><details id="editor-notes-original" class="notes-original" open><summary data-i18n="编辑原文" hidden>编辑原文</summary><label><span class="sr-only" data-i18n="备注">备注</span><textarea name="notes" rows="4" maxlength="20000" placeholder="记录现象、操作偏差、结果或原始记录来源…" data-i18n-placeholder="记录现象、操作偏差、结果或原始记录来源…"></textarea></label></details></section>
+        <section class="form-section" id="editor-sec-notes"><h3><span class="section-number">05</span><span data-i18n="实验观察与备注">实验观察与备注</span></h3><div id="editor-notes-preview" class="notes" hidden></div><p id="editor-notes-help" class="field-help" data-i18n="英文预览；展开下方原文可编辑。" hidden>英文预览；展开下方原文可编辑。</p><details id="editor-notes-original" class="notes-original" open><summary data-i18n="编辑原文" hidden>编辑原文</summary><label><span class="sr-only" data-i18n="备注">备注</span><textarea name="notes" rows="4" maxlength="20000" placeholder="记录现象、操作偏差、结果或原始记录来源…" data-i18n-placeholder="记录现象、操作偏差、结果或原始记录来源…"></textarea></label></details></section>
         <p class="form-hint" data-i18n="保存后，在实验详情中添加 XRD、NMR 或其他数据文件。">保存后，在实验详情中添加 XRD、NMR 或其他数据文件。</p>
         <p id="form-error" class="inline-error" role="alert" hidden></p>
       </div>
@@ -354,7 +394,7 @@
     <div class="dialog-header"><div><h2 id="project-settings-title" data-i18n="项目设置">项目设置</h2><p class="dialog-subtitle" data-i18n="决定这个项目使用哪些条件字段、如何称呼它们，以及哪些模板字段作为关键字段。">决定这个项目使用哪些条件字段、如何称呼它们，以及哪些模板字段作为关键字段。</p></div><button id="close-project-settings" class="icon-button" data-i18n-aria-label="关闭" aria-label="关闭">×</button></div>
     <div class="dialog-body">
       <label class="settings-project"><span data-i18n="实验项目">实验项目</span><select id="settings-project"></select></label>
-      <div class="settings-rename"><label><span data-i18n="项目名称">项目名称</span><input id="settings-project-name" maxlength="80" autocomplete="off"></label><button type="button" id="rename-project" data-i18n="改名">改名</button></div>
+      <div class="settings-rename"><label><span data-i18n="项目名称">项目名称</span><input id="settings-project-name" maxlength="80" autocomplete="off"></label><button type="button" id="rename-project" data-i18n="改名">改名</button><button type="button" id="delete-project" class="quiet danger" hidden data-i18n="删除空白项目">删除空白项目</button></div>
       <p id="project-settings-error" class="inline-error" role="alert" hidden></p>
       <section class="settings-section"><h3 data-i18n="内置条件字段">内置条件字段</h3><p class="field-help" data-i18n="关闭后，这个项目的筛选、表格、编辑器、对比和缺条件提示都不再显示该字段；已保存的数据保持不变。名称留空时使用默认名称。">关闭后，这个项目的筛选、表格、编辑器、对比和缺条件提示都不再显示该字段；已保存的数据保持不变。名称留空时使用默认名称。</p><div id="settings-builtin" class="table-scroll"></div></section>
       <section class="settings-section"><h3 data-i18n="关键字段">关键字段</h3><p class="field-help" data-i18n="从当前实验模板中选择最多 8 个字段。关键字段会出现在筛选、条件分布、列表、对比、CSV 和批量编辑中。">从当前实验模板中选择最多 8 个字段。关键字段会出现在筛选、条件分布、列表、对比、CSV 和批量编辑中。</p><div id="settings-key-fields"></div></section>
@@ -402,7 +442,7 @@
       <section class="backup-option">
         <h3 data-i18n="备份到文件夹（推荐）">备份到文件夹（推荐）</h3>
         <p class="field-help" data-i18n="首次复制全部数据；之后只复制新增附件并逐个校验 SHA-256。数据库最后写入，中途中断时上一次备份仍然完整。建议选择另一块磁盘或移动硬盘。">首次复制全部数据；之后只复制新增附件并逐个校验 SHA-256。数据库最后写入，中途中断时上一次备份仍然完整。建议选择另一块磁盘或移动硬盘。</p>
-        <label class="backup-path"><span data-i18n="备份文件夹（完整路径）">备份文件夹（完整路径）</span><input id="backup-path" maxlength="1000" autocomplete="off" spellcheck="false" data-i18n-placeholder="例如 E:\实验数据备份" placeholder="例如 E:\实验数据备份"></label>
+        <div class="backup-path"><label for="backup-path" data-i18n="备份文件夹（完整路径）">备份文件夹（完整路径）</label><div class="select-with-action"><input id="backup-path" maxlength="1000" autocomplete="off" spellcheck="false" data-i18n-placeholder="例如 E:\实验数据备份" placeholder="例如 E:\实验数据备份"><button type="button" id="browse-backup-folder" hidden data-i18n="浏览…">浏览…</button></div></div>
         <label class="lab-check"><input id="backup-verify" type="checkbox"><span data-i18n="同时重新校验备份中已有的文件（较慢）">同时重新校验备份中已有的文件（较慢）</span></label>
         <div id="backup-progress" class="backup-progress" hidden><progress id="backup-bar" max="1" value="0"></progress><p id="backup-progress-text" class="field-help" role="status" aria-live="polite"></p></div>
       </section>

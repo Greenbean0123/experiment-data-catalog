@@ -4,9 +4,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 PACKAGE_NAME = "Experiment-Data-Catalog"
-FILES = ("server.py", "web/index.html", "web/app.js", "web/style.css", "web/i18n.js", "web/newapi-theme.css", "start.ps1", "stop.ps1",
+FILES = ("server.py", "web/index.html", "web/app.js", "web/style.css", "web/i18n.js", "web/theme.css", "start.ps1", "stop.ps1",
          "web/locked.html", "web/locked.css", "启动 实验数据目录.cmd", "停止 实验数据目录.cmd", "README.md", "LICENSE",
-         "test_server.py", "test_app.cjs", "test_ui.cjs", "test_catalog.json", "package_app.py", ".gitignore", "LICENSE-MIT", "THIRD_PARTY_NOTICES.txt",
+         "test_server.py", "test_app.cjs", "test_ui.cjs", "test_catalog.json", "package_app.py", ".gitignore", "THIRD_PARTY_NOTICES.txt",
          "desktop.py", "package_desktop.py", "requirements-desktop.txt", "test_desktop.py", "LICENSE-proxy-tools.txt",
          "licenses/BLAKE2-CPython-3.12.10.txt", "licenses/Expat-2.7.1.txt", "licenses/HACL-CPython-3.12.10.txt",
          "licenses/OpenSSL-3.0.16.txt", "licenses/SQLite-3.49.1.md", "licenses/SOURCES.txt", "licenses/Unicode-15.0.0.txt",

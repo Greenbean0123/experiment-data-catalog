@@ -82,8 +82,8 @@ RUNTIME_FILES = {
 }
 LOCAL_NOTICES = {
     "licenses/Python.txt": Path(sys.base_prefix) / "LICENSE.txt",
-    "licenses/new-api/LICENSE": ROOT / "LICENSE",
-    "licenses/new-api/THIRD_PARTY_NOTICES.txt": ROOT / "THIRD_PARTY_NOTICES.txt",
+    "licenses/experiment-data-catalog/LICENSE": ROOT / "LICENSE",
+    "licenses/experiment-data-catalog/THIRD_PARTY_NOTICES.txt": ROOT / "THIRD_PARTY_NOTICES.txt",
     "licenses/proxy_tools/LICENSE-upstream.txt": ROOT / "LICENSE-proxy-tools.txt",
     **{name: ROOT / name for name in FILES if name.startswith("licenses/")},
 }

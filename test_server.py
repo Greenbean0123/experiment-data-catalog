@@ -1,5 +1,6 @@
 """Run with: py -3.9 -m unittest -v test_server.py (temporary data only)."""
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -462,7 +463,7 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual((closed["id"], closed["status"]), (legacy, status))
                 self.assertEqual((pending["status"], pending["missing"]), ("pending", ["temperature"]))
 
-    def test_template_review_decision_stays_with_its_project(self):
+    def test_moved_template_review_decision_does_not_cover_the_new_project(self):
         record = self.store.save({"sample_id": "Moved film"})
         destination = self.store.add_catalog_item("projects", {"name": "Other film lab"})["project"]["id"]
         for project, label in (("default", "Pressure"), (destination, "Substrate")):
@@ -489,7 +490,7 @@ class StoreTests(unittest.TestCase):
         row, = self.store.list()
         self.store.save({**row, "project_id": destination, "lab_data": {"template_revision": 1}}, record)
         self.assertEqual([(item["project_id"], item["status"], item["missing"]) for item in issues()],
-                         [("default", "dismissed", ["Pressure"]), (destination, "pending", ["Substrate"])])
+                         [(destination, "dismissed", ["Pressure"]), (destination, "pending", ["Substrate"])])
 
     def test_key_field_review_disposition_survives_casing_only_rename(self):
         field = dict(section="condition", label="Substrate", type="text")
@@ -1708,7 +1709,7 @@ store.add_file("", "unfinished.csv", "XRD", io.BytesIO(b"1,2"), 3,
         self.assertEqual(fitted["background"], [7222, 7200, 7190], "bkg column is returned aligned with points")
         self.assertEqual(preview("nobkg.csv", b'two_theta_deg,observed_intensity\n10,1\n11,2\n')["background"], [])
         self.assertEqual(preview("bkg-as-y.csv", b'x,bkg\n10,1\n11,2\n')["background"], [], "The y column itself is never treated as background")
-        self.assertEqual(preview("bad-x.csv", b'x,y,extra\n10,3,0\nbad,5,1\n')["points"], [])
+        self.assertEqual(preview("bad-x.csv", b'x,y,extra\n10,3,0\nbad,5,1\n')["points"], [[3, 0], [5, 1]])
         self.assertEqual(preview("quote.csv", b'"line 1\nline 2","<script>"\n')["rows"], [["line 1\nline 2", "<script>"]])
         limited = preview("long.csv", b"x,y\n" + b"1,2\n" * 55)
         self.assertEqual(len(limited["rows"]), 51)
@@ -1722,6 +1723,121 @@ store.add_file("", "unfinished.csv", "XRD", io.BytesIO(b"1,2"), 3,
         path, mime = preview("image.png", b"\x89PNG\r\n\x1a\nmore bytes")
         self.assertEqual(mime, "image/png")
         self.assertTrue(path.is_file())
+
+    def test_text_spectra_labels_encodings_and_axis_selection(self):
+        record = self.store.save({"sample_id": "Preview formats"})
+
+        def attach(name, contents):
+            return self.store.add_file(record, name, "XRD", io.BytesIO(contents), len(contents))
+
+        tables = [
+            ("semicolon.csv", "角度;强度;bkg\n10;5;1\n11;8;2\n".encode("gb18030"), ["角度", "强度", "bkg"]),
+            ("tabs.tsv", b"\xef\xbb\xbf\nangle\tcounts\tbkg\r\n10\t5\t1\r\n11\t8\t2\r\n", ["angle", "counts", "bkg"]),
+            ("plain.txt", b"0 100\n[Instrument]\nModel 10\n# angle intensity bkg\n10  5  1\n// comment\n11  8  2\nfooter\n", ["angle", "intensity", "bkg"]),
+            ("pattern.xy", b"% metadata\rAngle;Trace;BKG\r10;5;1\r11;8;2\r", ["Angle", "Trace", "BKG"]),
+            ("pattern.asc", b"; metadata\nScan: 123\n// position,signal,bkg\n10,5,1\n11,8,2\n", ["position", "signal", "bkg"]),
+            ("trace.txt", b"# angle\tcounts\tbkg\n10\t5\t1\n11\t8\t2\n", ["angle", "counts", "bkg"]),
+        ]
+        for name, content, columns in tables:
+            with self.subTest(name=name):
+                file_id = attach(name, content)
+                main = self.store.preview(file_id)
+                self.assertEqual((main["columns"], main["numeric_columns"]), (columns, [0, 1, 2]))
+                self.assertEqual((main["labels"], main["points"], main["background"]), (columns[:2], [[10, 5], [11, 8]], [1, 2]))
+                self.assertEqual((main["x_column"], main["y_column"]), (0, 1))
+                alternate = self.store.preview(file_id, 2, 0)
+                self.assertEqual((alternate["labels"], alternate["points"], alternate["background"]),
+                                 ([columns[2], columns[0]], [[1, 10], [2, 11]], []))
+                self.assertEqual((alternate["x_column"], alternate["y_column"]), (2, 0))
+                self.assertEqual(alternate["rows"], main["rows"])
+        raw_id = attach("unnamed.xy", b"1 2 3\n4 5 6\n")
+        names = self.store.preview(raw_id, 1, 2)
+        self.assertEqual((names["columns"], names["labels"], names["points"]), (["1", "2", "3"], ["2", "3"], [[2, 3], [5, 6]]))
+        mixed = self.store.preview(attach("mixed.csv", b"label,scan,value,nan\na,1,2,NaN\nb,3,4,Infinity\n"), 1, 2)
+        self.assertEqual((mixed["numeric_columns"], mixed["points"]), ([1, 2], [[1, 2], [3, 4]]))
+        self.assertEqual(self.store.preview(attach("notes.txt", b"Instrument offline\nNo data\n"))["points"], [])
+        for axes in ((0, 0), (-1, 1), (0, 3), ("0", 1), (True, 2)):
+            with self.subTest(axes=axes), self.assertRaises(Problem):
+                self.store.preview(raw_id, *axes)
+        for index, char in enumerate(b"\x00\x02\x08\x0b\x0c\x0e\x1f"):
+            with self.subTest(control=char), self.assertRaises(Problem):
+                self.store.preview(attach(f"binary-{index}.asc", b"1 2\n" + bytes([char]) + b"3 4\n"))
+        limited = self.store.preview(attach("exact.csv", b"x,y\n" + b"1,2\n\n" * 20000))
+        self.assertEqual((len(limited["points"]), len(limited["rows"]), limited["truncated"]), (20000, 51, True))
+        with self.assertRaises(Problem) as many:
+            self.store.preview(attach("many.xy", b"1 2\n" * 20001))
+        self.assertEqual(many.exception.status, 413)
+
+    def test_spectrum_preview_ignores_metadata_with_numeric_values(self):
+        record = self.store.save({"sample_id": "Numeric spectrum metadata"})
+        for name, heading in (("scan.asc", b"*MEAS_SCAN_STEP 0.02"), ("scan.txt", b"Step 0.02"),
+                              ("comma.asc", b"Step,0.02")):
+            with self.subTest(name=name):
+                separator = b"," if b"," in heading else b" "
+                rows = [[b"1", b"2"], [b"3", b"4"]]
+                source = b"\n".join([heading, *(separator.join(row) for row in rows)])
+                file_id = self.store.add_file(record, name, "XRD", io.BytesIO(source), len(source))
+                preview = self.store.preview(file_id)
+                self.assertEqual(preview["rows"], [["1", "2"], ["3", "4"]])
+                self.assertEqual((preview["columns"], preview["labels"]), (["1", "2"], []))
+                self.assertEqual(preview["points"], [[1, 2], [3, 4]])
+
+    def test_csv_spectrum_with_comments_and_automatic_numeric_axes(self):
+        record = self.store.save({"sample_id": "Instrument exports"})
+
+        def attach(name, source):
+            return self.store.add_file(record, name, "XRD", io.BytesIO(source), len(source))
+
+        for name, split in (("curve.csv", ","), ("curve.tsv", "\t")):
+            with self.subTest(name=name):
+                metadata = "# Instrument settings\n" * 3 + f"# 角度{split}计数{split}bkg\n"
+                source = (metadata + f"1{split}2{split}3\n# comment\n4{split}5{split}6\n").encode("gb18030")
+                with patch.object(server, "MAX_PREVIEW_ROWS", 2):
+                    preview = self.store.preview(attach(name, source))
+                    self.assertEqual(preview["points"], [[1, 2], [4, 5]])
+                    self.assertEqual(preview["labels"], ["角度", "计数"])
+                    self.assertEqual(preview["background"], [3, 6])
+                    self.assertEqual(len(preview["rows"]), 3)
+                    with self.assertRaises(Problem) as too_many:
+                        self.store.preview(attach("more-" + name, source + f"7{split}8{split}9\n".encode()))
+                    self.assertEqual(too_many.exception.status, 413)
+
+        file_id = attach("table.csv", b"sample,run,angle,observed,fitted\na,A,1,2,3\nb,B,4,5,6\n")
+        preview = self.store.preview(file_id)
+        self.assertEqual(preview["numeric_columns"], [2, 3, 4])
+        self.assertEqual((preview["x_column"], preview["y_column"]), (2, 3))
+        self.assertEqual((preview["labels"], preview["points"]), (["angle", "observed"], [[1, 2], [4, 5]]))
+        selected = self.store.preview(file_id, 4, 2)
+        self.assertEqual((selected["labels"], selected["points"]), (["fitted", "angle"], [[3, 1], [6, 4]]))
+
+    def test_large_selection_cleans_up_temp_table_after_binding_error(self):
+        selected = self.store.save({"sample_id": "Selected record"})
+        stale = self.store.save({"sample_id": "Stale selection"})
+        selection = [selected, *[f"missing-{index}" for index in range(500)]]
+        temp_table = "SELECT 1 FROM sqlite_temp_master WHERE name='selected_records'"
+        with self.store.connect() as db:
+            with self.assertRaises(UnicodeEncodeError):
+                self.store.list(ids=[*selection, "\ud800"], db=db)
+            self.assertIsNone(db.execute(temp_table).fetchone())
+            db.execute("CREATE TEMP TABLE selected_records (id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO temp.selected_records VALUES (?)", (stale,))
+            rows = self.store.list(ids=selection, project_id="default", db=db)
+            self.assertEqual([row["id"] for row in rows], [selected])
+            self.assertIsNone(db.execute(temp_table).fetchone())
+
+    def test_reviews_scan_attachment_directory_once(self):
+        attached = self.store.save({"sample_id": "Attached"})
+        missing = self.store.save({"sample_id": "Missing"})
+        self.store.add_file(attached, "raw.csv", "XRD", io.BytesIO(b"1,2"), 3)
+        missing_file = self.store.add_file(missing, "raw.csv", "XRD", io.BytesIO(b"3,4"), 3)
+        path = self.store.files / missing_file
+        path.unlink()
+        path.mkdir()
+        with patch.object(server.os, "scandir", wraps=os.scandir) as scan, \
+                patch.object(Path, "is_file", side_effect=AssertionError("Unexpected per-file stat")):
+            items = self.store.review_list()["items"]
+        scan.assert_called_once_with(self.store.files)
+        self.assertEqual([item["record_id"] for item in items if item["kind"] == "missing_data"], [missing])
 
     def test_attachment_integrity_and_backup_restore(self):
         record_id = self.store.save({"sample_id": "XY-附件"})
@@ -2630,9 +2746,9 @@ class HTTPTests(unittest.TestCase):
     def test_console_assets_and_source_distribution(self):
         from package_app import FILES, PACKAGE_NAME
         for path, content, mime in (("/i18n.js", b"CatalogI18n", "text/javascript"),
-                                    ("/newapi-theme.css", b"QuantumNous", "text/css"),
-                                    ("/notices.txt", b"AGPL", "text/plain"),
-                                    ("/license.txt", b"GNU AFFERO GENERAL PUBLIC LICENSE", "text/plain")):
+                                    ("/theme.css", b"Experiment Data Catalog", "text/css"),
+                                    ("/notices.txt", b"CC BY 4.0", "text/plain"),
+                                    ("/license.txt", b"MIT License", "text/plain")):
             with self.subTest(path=path):
                 status, data, headers = self.request(path)
                 self.assertEqual(status, 200)
@@ -2644,8 +2760,8 @@ class HTTPTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(data)) as source:
             self.assertIsNone(source.testzip())
             self.assertEqual(set(source.namelist()), {PACKAGE_NAME + "/" + name for name in FILES})
-            for name in ("web/i18n.js", "web/newapi-theme.css", "web/locked.html", "web/locked.css",
-                         "LICENSE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.txt"):
+            for name in ("web/i18n.js", "web/theme.css", "web/locked.html", "web/locked.css",
+                         "LICENSE", "THIRD_PARTY_NOTICES.txt"):
                 self.assertIn(PACKAGE_NAME + "/" + name, source.namelist())
             self.assertFalse(any(part in name for name in source.namelist()
                                  for part in ("/data/", "/research/", "/.test-tools/", ".log")))
@@ -2814,6 +2930,225 @@ class Milestone3Tests(unittest.TestCase):
         self.address = f"http://127.0.0.1:{self.server.server_port}"
         self.cookie = session_cookie(self.server)
 
+    def test_post_csv_export_matches_get_and_accepts_large_selections(self):
+        first = self.store.save({"sample_id": "Export A", "notes": "=formula"})
+        self.store.save({"sample_id": "Unselected"})
+        second = self.store.save({"sample_id": "Export B"})
+        route = "/api/export.csv"
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                status, expected, _ = self.request(route + "?" + urlencode({"ids": f"{first},{second}", "lang": language}))
+                self.assertEqual(status, 200)
+                ids = [first, second, first, *[f"missing-{index:032x}" for index in range(49997)]]
+                status, data, headers = self.request(route, {"ids": ids, "lang": language}, "POST")
+                self.assertEqual((status, data), (200, expected))
+                self.assertEqual(headers["Content-Type"], "text/csv; charset=utf-8")
+                self.assertEqual(headers["Content-Disposition"], "attachment; filename*=UTF-8''Experiment-data.csv")
+                self.assertIn(b"Export A", data)
+                self.assertNotIn(b"Unselected", data)
+        payload = {"ids": [second]}
+        for invalid_language in ("fr", "", "EN"):
+            self.assertEqual(self.request_json(route + "?" + urlencode({"lang": invalid_language}), status=400),
+                             {"error": "不支持的导出语言。"})
+        self.assertEqual(self.request(route, payload, "POST", authenticate=False)[0], 401)
+        self.assertEqual(self.request(route, payload, "POST", origin="https://example.org")[0], 403)
+        self.assertEqual(self.request(route, payload, "POST", headers={"Content-Type": "text/plain"})[0], 415)
+        for invalid in ([], {}, {"ids": "wrong"}, {"ids": [None]}, {"ids": ["\ud800"]},
+                        {"ids": [second] * 50001}, {"ids": [second], "lang": "fr"}):
+            self.assertEqual(self.request(route, invalid, "POST")[0], 400)
+        empty = b'{"ids": [], "lang": "en"}'
+        body = empty.ljust(server.MAX_EXPORT_BODY, b" ")
+        self.assertEqual(self.request(route, body, "POST")[:2], self.request(route + "?lang=en")[:2])
+        self.assertEqual(self.request(route, empty, "POST", headers={"Content-Length": str(server.MAX_EXPORT_BODY + 1)})[0], 413)
+
+    def test_post_share_validates_revisions_and_reports_full_disk(self):
+        first = self.store.save({"sample_id": "Share A", "experiment_no": "Batch"})
+        second = self.store.save({"sample_id": "Share B", "experiment_no": "Batch"})
+        self.store.add_file(second, "trace.csv", "XRD", io.BytesIO(b"1,2"), 3)
+        route = "/api/experiments/share.zip"
+        payload = {"ids": [second, first], "revisions": ["02", 1], "lang": "en"}
+        status, data, headers = self.request(route, payload, "POST")
+        self.assertEqual((status, headers["Content-Type"]), (200, "application/zip"))
+        self.assertRegex(headers["Content-Disposition"], r"^attachment; filename\*=UTF-8''Experiments-[0-9]{4}-[0-9]{2}-[0-9]{2}\.zip$")
+        legacy = route + "?" + urlencode({"ids": f"{second},{first}", "revisions": "2,1", "lang": "en"})
+        with zipfile.ZipFile(io.BytesIO(data)) as actual, zipfile.ZipFile(io.BytesIO(self.request(legacy)[1])) as expected:
+            self.assertEqual(actual.namelist(), expected.namelist())
+            for member in actual.namelist():
+                self.assertEqual(actual.read(member), expected.read(member))
+        for ids, revisions in (([], []), ("bad", []), ([7], [1]), ([first], []), ([first], "1"),
+                               ([first], [False]), ([first], [0]), ([first], ["-1"]), ([first], [1.0]),
+                               ([first, first], [1, 1]), ([first] * 501, [1] * 501)):
+            with self.subTest(ids=ids[:2], revisions=revisions[:2]):
+                self.assertEqual(self.request(route, {**payload, "ids": ids, "revisions": revisions}, "POST")[0], 400)
+        boundary_ids = [first, *[f"{index:032x}" for index in range(499)]]
+        self.assertEqual(self.request(route, {**payload, "ids": boundary_ids, "revisions": [1] * 500}, "POST")[0], 409)
+        self.assertEqual(self.request(route, {**payload, "revisions": [1, 1]}, "POST")[0], 409)
+        with patch.object(self.store, "share_experiments", side_effect=OSError(errno.ENOSPC, "disk full")):
+            self.assertEqual(self.request_json(route, payload, "POST", 507),
+                             {"error": "Free up temporary disk space or export fewer experiments."})
+
+    def test_mutation_responses_ignore_unrelated_records_and_templates(self):
+        template = self.store.save_template({"project_id": "default", "revision": 0, "name": "Template", "fields": [
+            {"label": "Pressure", "section": "condition", "type": "number", "required": True},
+        ]})
+        first = self.store.save({"sample_id": "Targeted A", "experiment_no": "Cluster"})
+        second = self.store.save({"sample_id": "Targeted B", "experiment_no": "Cluster"})
+        outside = self.store.save({"sample_id": "Out of group"})
+        project = self.store.add_catalog_item("projects", {"name": "Unrelated"})["project"]["id"]
+        self.store.save_template({"project_id": project, "revision": 0, "name": "Other", "fields": []})
+        unrelated = self.store.save({"sample_id": "Unrelated sample", "project_id": project})
+        issue = next(item for item in self.store.review_list()["items"] if item["record_id"] == first and item["kind"] == "missing_conditions")
+        review = self.store.add_review({"issue_id": issue["id"]})
+        with self.store.connect() as db:
+            db.execute("UPDATE experiments SET extra_conditions='broken' WHERE id=?", (unrelated,))
+            db.execute("UPDATE template_versions SET definition='broken' WHERE project_id=?", (project,))
+        self.assertEqual([row["id"] for row in self.store.list(ids=[first, second, unrelated], project_id="default")], [second, first])
+        self.assertEqual(self.store.list(ids=[], project_id=project), [])
+        self.assertEqual([row["id"] for row in self.store.list(project_id="default")], [outside, second, first])
+        record = self.request_json(f"/api/experiments/{first}", {"sample_id": "Targeted A", "experiment_no": "Cluster", "revision": 1}, "PUT")["record"]
+        self.assertEqual(record["template"], template)
+        shared = self.store.shared_defaults("default", "Cluster")
+        saved = self.request_json(f"/api/experiments/{first}", {**record, "shared_token": shared["token"], "temperature": 50}, "PUT")
+        self.assertCountEqual([row["id"] for row in saved["records"]], [first, second])
+        choice = {"preview": False, "status": "dismissed", "note": "Not measured", "missing": issue["missing"],
+                  "revision": review["revision"], "record_revision": saved["record"]["revision"]}
+        rows = self.request_json(f"/api/reviews/{review['id']}/decide", choice, "POST")["records"]
+        self.assertEqual([row["id"] for row in rows], [first])
+        bulk = {"preview": False, "records": [{"id": first, "revision": rows[0]["revision"]}],
+                "changes": {"temperature": {"mode": "set", "value": 75}}}
+        self.assertEqual([row["id"] for row in self.request_json("/api/experiments/bulk", bulk, "POST")["records"]], [first])
+        file_id = self.store.add_file(first, "targeted.csv", "XRD", io.BytesIO(b"1,2"), 3)
+        revision = self.store.list(ids=[first])[0]["revision"]
+        result = self.request_json(f"/api/files/{file_id}/update", {"name": "updated.csv", "record_revision": revision}, "POST")
+        self.assertEqual([(row["id"], row["files"][0]["name"]) for row in result["records"]], [(first, "updated.csv")])
+        self.assertEqual(self.request(f"/api/export.csv?ids={first}")[0], 200)
+        self.assertEqual(self.request("/api/export.csv", {"ids": [first]}, "POST")[0], 200)
+
+    def test_experiments_etag_skips_hydration_and_covers_mutable_state(self):
+        route = "/api/experiments"
+        status, _, headers = self.request(route)
+        self.assertEqual(status, 200)
+        tag = headers["ETag"]
+        self.assertRegex(tag, r'^"[0-9a-f]{64}"$')
+        with patch.object(self.store, "list", side_effect=AssertionError("Conditional read hydrated records")):
+            for match in (tag, f'"other", W/{tag}, "next"', "*"):
+                status, body, cached = self.request(route, headers={"If-None-Match": match})
+                self.assertEqual((status, body, cached["ETag"], cached["Cache-Control"]), (304, b"", tag, "no-store"))
+                self.assertNotIn("Content-Length", cached)
+        self.assertEqual(self.request(route, headers={"If-None-Match": tag}, authenticate=False)[0], 401)
+
+        def changed():
+            nonlocal tag
+            status, body, headers = self.request(route, headers={"If-None-Match": tag})
+            self.assertEqual(status, 200)
+            self.assertNotEqual(headers["ETag"], tag)
+            tag = headers["ETag"]
+            return json.loads(body)
+
+        template = {"project_id": "default", "name": "Before", "fields": []}
+        first = self.store.save_template({**template, "revision": 0})
+        self.assertEqual(changed()["template_versions"], {"default": {"1": first}})
+        record = self.store.save({"sample_id": "ETag record"})
+        self.assertEqual(changed()["experiments"][0]["template"], first)
+        second = self.store.save_template({**template, "name": "After", "revision": 1})
+        catalog = changed()
+        self.assertEqual(catalog["template_versions"], {"default": {"1": first, "2": second}})
+        self.assertEqual((catalog["templates"]["default"], catalog["experiments"][0]["template"]), (second, first))
+        self.store.save({"sample_id": "ETag record", "revision": 1, "notes": "Updated"}, record)
+        self.assertEqual(changed()["experiments"][0]["notes"], "Updated")
+        file_id = self.store.add_file(record, "tag.csv", "XRD", io.BytesIO(b"1,2"), 3)
+        self.assertEqual(changed()["category_counts"]["XRD"], {"active": 1, "trashed": 0})
+        self.store.change_file(file_id, "delete", {"record_revision": 3})
+        self.assertEqual(changed()["trash_count"], 1)
+        self.store.purge_trash({"confirm": "purge", "file_ids": [file_id]})
+        self.assertEqual(changed()["trash_count"], 0)
+        self.store.rename_project("default", {"name": "Renamed"})
+        self.assertEqual(changed()["experiments"][0]["project_name"], "Renamed")
+        self.store.add_catalog_item("categories", {"name": "Raman"})
+        self.assertIn("Raman", changed()["kinds"])
+        self.store.add_catalog_item("condition-options", {"field": "precursor", "name": "Optional"})
+        self.assertIn("Optional", changed()["condition_options"]["precursor"])
+        self.store.save_project_settings("default", {"revision": 0, "settings": {"phase_presets": ["Phase"]}})
+        self.assertEqual(changed()["project_settings"]["default"]["revision"], 1)
+        self.store.put_setting("onboarding_done", True)
+        self.assertTrue(changed()["onboarding"]["done"])
+        demo = self.store.create_demo()["project_id"]
+        self.assertEqual(changed()["demo_project_id"], demo)
+        path = self.store.data / server.LOCAL_CATALOG
+        path.write_text('{"translations":{"en":{"Renamed":"New name"}}}', encoding="utf-8")
+        self.assertEqual(changed()["translations"]["en"]["Renamed"], "New name")
+        path.write_text("{invalid", encoding="utf-8")
+        changed()
+        self.store.set_backup_progress(state="running", done_files=5)
+        self.assertEqual(changed()["backup"]["done_files"], 5)
+        self.store.record_zip_backup({"records": 13, "files": 4, "bytes": 20})
+        self.assertEqual(changed()["backup"]["last"]["kind"], "zip")
+
+    def test_expanded_file_preview_http_types_headers_and_input_bounds(self):
+        record = self.store.save({"sample_id": "Document previews"})
+
+        def attach(name, contents):
+            key = self.store.add_file(record, name, "XRD", io.BytesIO(contents), len(contents))
+            return f"/api/files/{key}"
+
+        spectrum = attach("spectrum.xy", b"# x observed fitted\n1 10 9\n2 20 19\n") + "/preview"
+        data = self.request_json(spectrum + "?x=0&y=2")
+        self.assertEqual((data["points"], data["labels"], data["x_column"], data["y_column"]), ([[1, 9], [2, 19]], ["x", "fitted"], 0, 2))
+        self.assertEqual(self.request_json(spectrum + "?y=2")["points"], data["points"])
+        for query in ("x=", "x=true", "x=-1&y=2", "x=2&y=2", "x=0&y=10", "x=99999999999"):
+            self.assertEqual(self.request(spectrum + "?" + query)[0], 400)
+        for name, contents in (("little.TIF", b"II*\x00\x08\x00more"), ("big.tiff", b"MM\x00*\x00\x00more")):
+            status, body, headers = self.request(attach(name, contents) + "/preview")
+            self.assertEqual((status, body, headers["Content-Type"]), (200, contents, "image/tiff"))
+            self.assertIn("object-src 'none'", headers["Content-Security-Policy"])
+        pdf = attach("研究 paper.pdf", b"%PDF-1.7\nexample")
+        file_id = pdf.rsplit("/", 1)[1]
+        self.assertEqual(self.store.preview(file_id), {"path": self.store.files / file_id,
+                                                      "mime": "application/pdf", "name": "研究 paper.pdf"})
+        with patch.object(self.store, "file", wraps=self.store.file) as lookup:
+            status, body, headers = self.request(pdf + "/preview")
+        lookup.assert_called_once_with(file_id)
+        self.assertEqual((status, body, headers["Content-Type"]), (200, b"%PDF-1.7\nexample", "application/pdf"))
+        self.assertEqual(headers["Content-Disposition"], "inline; filename*=UTF-8''%E7%A0%94%E7%A9%B6%20paper.pdf")
+        self.assertEqual(headers["Content-Security-Policy"],
+                         "default-src 'none'; object-src 'self'; frame-ancestors 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")
+        for route in (pdf, "/api/experiments", "/"):
+            self.assertIn("object-src 'none'", self.request(route)[2]["Content-Security-Policy"])
+        self.assertEqual(self.request(pdf + "/preview", authenticate=False)[0], 401)
+        for name in ("fake.tif", "fake.pdf"):
+            self.assertEqual(self.request(attach(name, b"<html>invalid") + "/preview")[0], 415)
+        with patch.object(server, "MAX_DOCUMENT_PREVIEW", 8):
+            self.assertEqual(self.request(pdf + "/preview")[0], 413)
+            self.assertEqual(self.request(attach("big guarded.tiff", b"MM\x00*morebytes") + "/preview")[0], 413)
+
+    def test_mutating_requests_reject_cross_site_fetch_metadata(self):
+        route = "/api/experiments"
+        cross_site = {"Sec-Fetch-Site": "cross-site"}
+        status, body, _ = self.request(route, {"sample_id": "Cross-site"}, "POST", headers=cross_site)
+        self.assertEqual((status, json.loads(body)), (403, {"error": "请从本机实验数据目录页面操作。"}))
+        status, body, _ = self.request(route, headers=cross_site)
+        self.assertEqual((status, json.loads(body)["experiments"]), (200, []))
+        self.assertEqual(self.request(route, {"sample_id": "Same origin"}, "POST",
+                                      headers={"Sec-Fetch-Site": "same-origin"})[0], 201)
+
+    def test_zip_backup_rejects_missing_and_changed_attachments(self):
+        record = self.store.save({"sample_id": "Backup"})
+        body = b"1,2\n"
+        name = "测量.csv"
+        key = self.store.add_file(record, name, "XRD", io.BytesIO(body), len(body))
+        path = self.store.files / key
+        path.unlink()
+        route = "/api/backup.zip"
+        self.assertEqual(self.request_json(route, status=409), {"error": f"附件文件缺失：{name}"})
+        path.write_bytes(b"3,4\n")
+        self.assertEqual(self.request_json(route, status=409), {"error": f"附件校验失败：{name}"})
+        self.assertIsNone(self.store.backup_status()["last"])
+        path.write_bytes(body)
+        status, data, _ = self.request(route)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(archive.read("data/files/" + key), body)
+
     def test_project_rename_and_onboarding(self):
         before = self.request_json("/api/experiments")
         self.assertEqual(before["onboarding"], {"done": False, "empty": True})
@@ -2849,6 +3184,92 @@ class Milestone3Tests(unittest.TestCase):
             self.assertEqual(reopened.onboarding(db), {"done": True, "empty": False})
             self.assertIs(reopened.setting(db, "onboarding_done"), True)
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], server.SCHEMA_VERSION)
+
+    def test_delete_empty_project_guards_references_and_keeps_default_deleted(self):
+        route = "/api/projects/"
+        self.assertEqual(self.request(route + "default", method="DELETE")[0], 409)
+        self.assertEqual(self.request(route + "missing", method="DELETE")[0], 404)
+        project = self.store.add_catalog_item("projects", {"name": "Personal"})["project"]["id"]
+        record = self.store.save({"sample_id": "Kept", "project_id": project})
+        self.assertEqual(self.request(route + project, method="DELETE")[0], 409)
+        self.store.archive(record, {"archived": True, "revision": 1})
+        self.assertEqual(self.request(route + project, method="DELETE")[0], 409)
+        demo = self.store.create_demo()["project_id"]
+        self.assertEqual(self.request_json(route + demo, method="DELETE", status=409), {"error": "请使用移除示例项目的操作。"})
+        review_project = self.store.add_catalog_item("projects", {"name": "Review only"})["project"]["id"]
+        with self.store.connect() as db:
+            db.execute("""INSERT INTO review_items(id,project_id,experiment_no,kind,field,title,sources,created_at,updated_at)
+                          VALUES ('review',?,'Sample','folder_import','','Check','[]','now','now')""", (review_project,))
+        self.assertEqual(self.request(route + review_project, method="DELETE")[0], 409)
+        self.store.save_template({"project_id": "default", "revision": 0, "name": "Temporary", "fields": []})
+        self.store.save_project_settings("default", {"revision": 0, "settings": {"phase_presets": ["Phase"]}})
+        with self.store.connect() as db:
+            self.store.write_shared_defaults(db, "default", "unused", server.EMPTY_SHARED_STATE)
+        self.assertEqual(self.request(route + "default", method="DELETE", authenticate=False)[0], 401)
+        self.assertEqual(self.request(route + "default", method="DELETE", origin="https://example.org")[0], 403)
+        self.assertEqual(self.request_json(route + "default", method="DELETE"), {"deleted": "default"})
+        reopened = Store(self.store.data)
+        self.assertEqual([row["id"] for row in reopened.catalog()["projects"]], [project, demo, review_project])
+        with reopened.connect() as db:
+            for table in ("template_versions", "project_settings", "experiment_defaults"):
+                self.assertFalse(db.execute(f"SELECT 1 FROM {table} WHERE project_id='default'").fetchone())
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        created = self.request_json("/api/experiments", {"sample_id": "After deletion"}, "POST", 201)["record"]
+        self.assertEqual(created["project_id"], project)
+
+    def test_demo_does_not_count_as_the_last_regular_project(self):
+        self.request_json("/api/demo", {}, "POST", 201)
+        route = "/api/projects/default"
+        self.assertEqual(self.request_json(route, method="DELETE", status=409), {"error": "至少需要保留一个项目。"})
+        self.request_json("/api/demo", {"confirm": "delete-demo"}, "DELETE")
+        projects = self.request_json("/api/experiments")["projects"]
+        self.assertEqual(projects, [{"id": "default", "name": "默认项目"}])
+
+    def test_legacy_catalog_recovers_default_after_demo_removal(self):
+        self.request_json("/api/demo", {}, "POST", 201)
+        with self.store.connect() as db:
+            db.execute("DELETE FROM projects WHERE id='default'")
+        removed = self.request_json("/api/demo", {"confirm": "delete-demo"}, "DELETE")
+        self.assertFalse(removed["project_kept"])
+        projects = self.request_json("/api/experiments")["projects"]
+        self.assertEqual(projects, [{"id": "default", "name": "默认项目"}])
+        saved = self.request_json("/api/experiments", {"sample_id": "Recovered catalog"}, "POST", 201)
+        self.assertEqual(saved["record"]["project_id"], "default")
+
+    def test_create_record_returns_a_validation_error_with_no_projects(self):
+        with self.store.connect() as db:
+            db.execute("DELETE FROM projects")
+        self.assertEqual(self.request_json("/api/experiments", {"sample_id": "Legacy catalog"}, "POST", 400),
+                         {"error": "请选择有效的实验项目。"})
+
+    def test_linked_reviews_move_with_records_and_stale_reviews_allow_project_deletion(self):
+        source = self.store.add_catalog_item("projects", {"name": "Previous project"})["project"]["id"]
+        record = self.store.save({"project_id": source, "sample_id": "Moved sample"})
+        review_id = self.store.add_review({"record_id": record, "title": "Notebook review"})["id"]
+
+        def scope():
+            with self.store.connect() as db:
+                row = db.execute("SELECT record_id, project_id, coverage FROM review_items WHERE id=?", (review_id,)).fetchone()
+                return tuple(row)
+
+        def set_scope(project_id):
+            with self.store.connect() as db:
+                db.execute("UPDATE review_items SET project_id=?, coverage=? WHERE id=?",
+                           (project_id, '["builtin:temperature"]', review_id))
+
+        set_scope(source)
+        self.store.save({"sample_id": "Moved sample", "project_id": "default", "revision": 1}, record)
+        self.assertEqual(scope(), (record, "default", "[]"))
+        batch = self.store.history(record)["batches"][0]["id"]
+        set_scope("default")
+        preview = self.store.undo_history(batch, {"preview": True})
+        self.store.undo_history(batch, {"preview": False, "revisions": preview["revisions"]})
+        self.assertEqual(scope(), (record, source, "[]"))
+
+        self.store.save({"sample_id": "Moved sample", "project_id": "default", "revision": 3}, record)
+        set_scope(source)
+        self.assertEqual(self.request_json("/api/projects/" + source, method="DELETE"), {"deleted": source})
+        self.assertEqual(scope(), (record, "default", "[]"))
 
     def test_onboarding_preset_checks_revisions_and_saves_atomically(self):
         route = "/api/projects/default/preset"
@@ -3226,10 +3647,12 @@ class Milestone3Tests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertIsNone(self.store.setting(db, "demo_contents"))
 
-    def parse_upload(self, name, data, sheet=None, status=200):
+    def parse_upload(self, name, data, sheet=None, status=200, *, lang=None):
         query = {"name": name}
         if sheet is not None:
             query["sheet"] = sheet
+        if lang is not None:
+            query["lang"] = lang
         return self.request_json("/api/import/records/parse?" + urlencode(query), data, "POST", status)
 
     def test_record_import_csv_encodings_delimiters_and_limits(self):
@@ -3300,6 +3723,54 @@ class Milestone3Tests(unittest.TestCase):
         single_column = self.parse_upload("Single.csv", b"Notes\nwashed\nair dried\n")
         self.assertEqual(single_column["columns"], ["Notes"])
         self.assertEqual(single_column["rows"], [["washed"], ["air dried"]])
+
+    def test_record_import_xlsx_bounds_decompressed_reads_and_remaining_budget(self):
+        sheet = "xl/sheet.xml"
+        parts = {
+            "xl/workbook.xml": b'<workbook xmlns:r="urn:r"><sheets><sheet name="Sheet" r:id="r1"/></sheets></workbook>',
+            "xl/_rels/workbook.xml.rels": b'<Relationships><Relationship Id="r1" Target="sheet.xml" Type="worksheet"/></Relationships>',
+            sheet: b"<worksheet><sheetData/></worksheet>",
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as book:
+            for name, body in parts.items():
+                book.writestr(name, body)
+        data = buffer.getvalue()
+        total = sum(map(len, parts.values()))
+        with patch.object(server, "MAX_WORKBOOK_XML", total):
+            self.assertEqual(self.parse_upload("book.xlsx", data)["sheet"], "Sheet")
+        failure = {"error": server.UNREADABLE_IMPORT, "sheet": "Sheet", "sheets": ["Sheet"]}
+        with patch.object(server, "MAX_WORKBOOK_XML", total - 1):
+            self.assertEqual(self.parse_upload("book.xlsx", data, status=400), failure)
+
+        actual_open = zipfile.ZipFile.open
+        read_sizes = []
+
+        class PartStream(io.BytesIO):
+            def read(self, size=-1):
+                read_sizes.append(size)
+                return super().read(size)
+
+        def open_part(book, info):
+            if info.filename == sheet:
+                return PartStream(parts[sheet] + b" ")
+            return actual_open(book, info)
+
+        with patch.object(server, "MAX_WORKBOOK_XML", total), patch.object(zipfile.ZipFile, "open", open_part):
+            expected = {**failure, "error": "This file cannot be read. Save it as a UTF-8 CSV or .xlsx and try again."}
+            self.assertEqual(self.parse_upload("book.xlsx", data, status=400, lang="en"), expected)
+        self.assertEqual(read_sizes, [len(parts[sheet]) + 1])
+
+        original_getinfo = zipfile.ZipFile.getinfo
+        for attribute, value in (("flag_bits", 1), ("compress_type", zipfile.ZIP_BZIP2)):
+            def unsupported(book, name):
+                info = original_getinfo(book, name)
+                setattr(info, attribute, value)
+                return info
+
+            with self.subTest(attribute=attribute), patch.object(zipfile.ZipFile, "getinfo", unsupported), \
+                    patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("Unsupported member was opened")):
+                self.assertEqual(self.parse_upload("book.xlsx", data, status=400), {"error": server.UNREADABLE_IMPORT})
 
     def test_record_import_xlsx_shared_inline_formulas_dates_and_sheet_selection(self):
         ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -3409,6 +3880,66 @@ class Milestone3Tests(unittest.TestCase):
         upload = self.parse_upload("records.csv", source.getvalue().encode("utf-8"))
         return {"upload_id": upload["upload_id"], "project_id": project, "existing": existing,
                 "mapping": {str(index): target for index, target in enumerate(targets) if target}}
+
+    def test_record_import_english_row_messages_and_request_errors(self):
+        preview, commit = ("/api/import/records/" + action for action in ("preview", "commit"))
+        targets = ["sample_id", "experiment_no", "series", "experiment_date", "precursors", "temperature", "duration", "solvents", "notes"]
+        long_text = "a" * 121
+        too_many = ";".join(f"p{i}" for i in range(21))
+        bad = [long_text, long_text, long_text, "2023/02/29", too_many, "unknown", "-1", too_many, "a" * 20001]
+        payload = {**self.import_payload(targets, [bad, ["Repeated"], ["Repeated"], ["", "No sample"]]), "lang": "en"}
+        out = self.request_json(preview, payload, "POST")
+        self.assertEqual(out["counts"], {"create": 1, "skip": 0, "error": 3})
+        errors = out["rows"][0]["errors"]
+        expected_labels = ["Sample ID", "Experiment number", "Experiment series", "Experiment date", "Precursor",
+                           "Temperature", "Reaction / sampling time", "Solvents / ligands", "Notes"]
+        self.assertEqual(len(errors), len(expected_labels))
+        for label, error in zip(expected_labels, errors):
+            self.assertIn("Row 1: " + label, error)
+            self.assertTrue(error.isascii(), error)
+        self.assertEqual(errors[5], "Row 1: Temperature is not a valid number.")
+        self.assertEqual(out["rows"][2]["errors"], ["Row 3: Sample ID is repeated in this file."])
+        self.assertEqual(out["rows"][3]["errors"], ["Row 4: Sample ID: Enter a sample ID."])
+        self.assertEqual(self.request_json(commit, {**payload, "token": out["token"]}, "POST", 400),
+                         {"error": "Fix errors in 3 rows before importing."})
+        for mapping, message in (({"0": 4}, "Invalid import field mapping."), ({"0": "extra:"}, "Invalid import field mapping."),
+                                 ({"0": "temperature"}, "Map one column to Sample ID."),
+                                 ({"0": "sample_id", "1": "temperature", "2": "temperature"}, "Map each field to only one column.")):
+            self.assertEqual(self.request_json(preview, {**payload, "mapping": mapping}, "POST", 400), {"error": message})
+        self.assertEqual(self.request(preview, {**payload, "lang": ["en"]}, "POST")[0], 400)
+        self.assertEqual(self.request_json(preview, {**payload, "upload_id": "expired"}, "POST", 404),
+                         {"error": "The import file expired. Select the file again."})
+        missing_batch = "/api/import/batches/" + "a" * 32 + "/archive"
+        self.assertEqual(self.request_json(missing_batch, {"lang": "en"}, "POST", 404), {"error": "Import batch not found."})
+
+        lang_labels = {"zh": "烧结温度", "en": "Furnace setting"}
+        self.store.save_project_settings("default", {"revision": 0, "settings": {"builtin": {"temperature": {"label": lang_labels}}}})
+        errors = self.request_json(preview, payload, "POST")["rows"][0]["errors"]
+        self.assertEqual(errors[5], "Row 1: Furnace setting is not a valid number.")
+        chinese = {key: value for key, value in payload.items() if key != "lang"}
+        self.assertEqual(self.request_json(preview, chinese, "POST")["rows"][0]["errors"][5], "第 1 行 烧结温度 不是有效的数值。")
+        valid = {**self.import_payload(["sample_id", "temperature"], [["Good", "45"]]), "lang": "en"}
+        token = self.request_json(preview, valid, "POST")["token"]
+        disabled = {"enabled": False, "label": lang_labels}
+        self.store.save_project_settings("default", {"revision": 1, "settings": {"builtin": {"temperature": disabled}}})
+        self.assertEqual(self.request_json(preview, valid, "POST", 400),
+                         {"error": "The project has disabled Furnace setting. It cannot be imported."})
+        self.assertEqual(self.request_json(commit, {**valid, "token": token}, "POST", 409),
+                         {"error": "The data changed. Preview the import again."})
+        plain = {**self.import_payload(["sample_id"], [["Good"]]), "lang": "en"}
+        token = self.request_json(preview, plain, "POST")["token"]
+        self.assertEqual(self.request_json(commit, {**plain, "token": token}, "POST", 201)["created"], 1)
+
+    def test_record_import_parse_uses_requested_language(self):
+        self.assertEqual(self.parse_upload("book.csv", b"x\nsample", lang="en")["rows"], [["sample"]])
+        self.assertEqual(self.parse_upload("book.csv", b"", status=400, lang="en"),
+                         {"error": "This file cannot be read. Save it as a UTF-8 CSV or .xlsx and try again."})
+        self.assertEqual(self.parse_upload("book.csv", b"x\n" + b"sample\n" * 2001, status=400, lang="en"),
+                         {"error": "Spreadsheets can have up to 2000 rows and 100 columns. Split the file and import again."})
+        self.assertEqual(self.parse_upload("book.csv", b"", status=400, lang=""),
+                         {"error": server.UNREADABLE_IMPORT})
+        self.assertEqual(self.parse_upload("book.csv", b"x\nsample", status=400, lang="fr"),
+                         {"error": "Choose an import language (zh or en)."})
 
     def test_record_import_preview_normalizes_and_reports_every_invalid_value(self):
         self.store.save_template({"project_id": "default", "revision": 0, "name": "Film", "fields": [
@@ -3673,6 +4204,39 @@ class DataSafetyTests(unittest.TestCase):
             Store(self.store.data)
         self.assertEqual(database.read_bytes(), before, "A newer catalog is left untouched")
 
+    def test_wal_and_indexes_keep_zip_folder_and_migration_snapshots_standalone(self):
+        snapshot = self.root / "manual.sqlite3"
+        with self.store.connect() as reader:
+            self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(reader.execute("PRAGMA synchronous").fetchone()[0], 1)
+            for table, column in (("files", "kind"), ("review_items", "record"), ("file_events", "record")):
+                indexes = {row["name"] for row in reader.execute(f"PRAGMA index_list({table})")}
+                self.assertIn(f"{table}_{column}", indexes)
+            reader.execute("BEGIN")
+            self.assertEqual(reader.execute("SELECT count(*) FROM experiments").fetchone()[0], 0)
+            self.add("Committed in WAL", "raw.csv", b"1,2")
+            self.assertTrue(self.store.db.with_name("experiments.sqlite3-wal").is_file())
+            self.assertEqual(self.store.snapshot_database(snapshot)[2]["records"], 1)
+            target = self.root / "mirror"
+            self.store.folder_backup(target)
+            zip_path = self.root / "snapshot.zip"
+            self.store.backup(zip_path)
+        extracted = self.root / "zip"
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(extracted)
+        self.set_version(self.store.db, server.SCHEMA_VERSION - 1)
+        reopened = Store(self.store.data)
+        migration, = (self.store.data / "migration-backups").glob("*.sqlite3")
+        for copy in (snapshot, target / "data" / self.store.db.name, migration, extracted / "data" / self.store.db.name):
+            with self.subTest(copy=copy.name), closing(sqlite3.connect(copy)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                self.assertEqual(db.execute("SELECT sample_id FROM experiments").fetchall(), [("Committed in WAL",)])
+        with reopened.connect() as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertFalse(list(target.rglob("*.sqlite3-wal")))
+        self.assertFalse(list(target.rglob(".part-*")))
+
     def test_schema_two_migration_snapshots_before_adding_project_settings(self):
         record = self.store.save({"sample_id": "From schema 2"})
         with self.store.connect() as db:
@@ -3786,7 +4350,7 @@ class DataSafetyTests(unittest.TestCase):
             db.execute("PRAGMA user_version=2")
         return fingerprint
 
-    def test_v2_template_review_does_not_follow_record_to_another_project(self):
+    def test_v2_template_review_does_not_cover_record_in_another_project(self):
         sample = self.store.save({"sample_id": "Moved legacy film"})
         other_project = self.store.add_catalog_item("projects", {"name": "Other legacy film lab"})["project"]["id"]
         for project, field_type in (("default", "number"), (other_project, "text")):
@@ -3805,7 +4369,7 @@ class DataSafetyTests(unittest.TestCase):
         upgraded.save({**row, "project_id": other_project, "lab_data": {"template_revision": 1}}, sample)
         issues = [(item["project_id"], item["status"], item["missing"]) for item in upgraded.review_list()["items"]
                   if item["kind"] == "missing_conditions"]
-        self.assertEqual(issues, [("default", "dismissed", ["Pressure"]), (other_project, "pending", ["Pressure"])])
+        self.assertEqual(issues, [(other_project, "dismissed", ["Pressure"]), (other_project, "pending", ["Pressure"])])
 
     def test_v2_builtin_review_fingerprint_can_be_decided_again_in_another_project(self):
         sample = self.store.save({"sample_id": "Moved legacy sample", "precursor": "Ni source",
@@ -3817,7 +4381,7 @@ class DataSafetyTests(unittest.TestCase):
         upgraded.save({**row, "project_id": other_project}, sample)
 
         closed, pending = [item for item in upgraded.review_list()["items"] if item["kind"] == "missing_conditions"]
-        self.assertEqual((closed["id"], closed["status"]), (fingerprint, "dismissed"))
+        self.assertEqual((closed["id"], closed["project_id"], closed["status"]), (fingerprint, other_project, "dismissed"))
         self.assertEqual((pending["project_id"], pending["status"], pending["missing"]),
                          (other_project, "pending", ["temperature"]))
         self.assertNotEqual(pending["id"], fingerprint)
@@ -4803,6 +5367,100 @@ class DataSafetyTests(unittest.TestCase):
         self.assertEqual(len(Store(target / "data").list()), 1)
         self.assertFalse(list(target.rglob(".part-*")))
 
+    def test_first_folder_backup_retry_recovers_only_the_matching_catalog(self):
+        self.add("Recovered", "a.csv", b"1,2")
+        target = self.root / "first 备份 #1"
+        marker = target / server.BACKUP_MARKER
+        real_replace = os.replace
+
+        def fail_history(source, destination):
+            if Path(destination).parent == target / "db-history":
+                raise OSError("history publication interrupted")
+            return real_replace(source, destination)
+
+        with patch.object(server.os, "replace", side_effect=fail_history), self.assertRaisesRegex(OSError, "interrupted"):
+            self.store.folder_backup(target)
+        self.assertFalse(marker.exists())
+        self.assertTrue((target / "data" / self.store.db.name).is_file())
+        self.assertFalse(list(target.rglob(".part-*")))
+        self.assertEqual(self.store.backup_target(str(target)), target)
+        self.store.folder_backup(target)
+        info = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual((info["app"], info["records"]), (server.BACKUP_APP, 1))
+        marker.write_text(json.dumps({**info, "app": "other tool"}), encoding="utf-8")
+        with self.assertRaises(Problem) as conflict:
+            self.store.backup_target(str(target))
+        self.assertEqual(conflict.exception.status, 409)
+        marker.write_text("[]", encoding="utf-8")
+        with self.assertRaises(Problem):
+            self.store.backup_target(str(target))
+        foreign = self.root / "foreign"
+        other = Store(foreign / "data")
+        for data in (None, "invalid JSON"):
+            if data is not None:
+                with other.connect() as db:
+                    db.execute("UPDATE app_settings SET value=? WHERE key='catalog_id'", (data,))
+            with self.assertRaises(Problem) as wrong:
+                self.store.backup_target(str(foreign))
+            self.assertEqual(wrong.exception.status, 409)
+        with other.connect() as db:
+            db.execute("DELETE FROM app_settings WHERE key='catalog_id'")
+        with self.assertRaises(Problem) as missing:
+            self.store.backup_target(str(foreign))
+        self.assertEqual(missing.exception.status, 409)
+
+    def test_http_shutdown_keeps_the_catalog_lock_until_folder_backup_finishes(self):
+        self.add("Backup on shutdown", "trace.csv", b"1,2")
+        service = make_server(self.store.data, 0)
+        copied, unblock, joining = threading.Event(), threading.Event(), threading.Event()
+        copy = service.store.copy_verified
+        wait = service.store.wait_for_folder_backup
+        mirror = self.root / "shutdown-mirror"
+
+        def delayed_copy(*args):
+            copied.set()
+            if not unblock.wait(10):
+                raise RuntimeError("Test never released the backup")
+            return copy(*args)
+
+        def mark_join():
+            joining.set()
+            wait()
+
+        def run():
+            with service:
+                service.serve_forever()
+
+        thread = threading.Thread(target=run)
+        with patch.object(service.store, "copy_verified", side_effect=delayed_copy), \
+                patch.object(service.store, "wait_for_folder_backup", side_effect=mark_join):
+            thread.start()
+            try:
+                address = f"http://127.0.0.1:{service.server_port}"
+                headers = {"Content-Type": "application/json", "X-Catalog-Local": "1", "Origin": address,
+                           "X-Catalog-Token": service.session_token}
+                request = Request(address + "/api/backup/folder", json.dumps({"path": str(mirror)}).encode(), headers)
+                with urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 202)
+                self.assertTrue(copied.wait(3))
+                server.running_session(self.store.data, stop=True)
+                self.assertTrue(joining.wait(3))
+                self.assertTrue(thread.is_alive())
+                self.assertTrue((self.store.data / server.SESSION_FILE).is_file())
+                with self.assertRaises(server.DataDirInUse):
+                    server.DataDirLock(self.store.data)
+            finally:
+                unblock.set()
+                service.shutdown()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(service.store.backup_worker.is_alive())
+        self.assertEqual(service.store.backup_status()["state"], "done")
+        self.assertTrue((mirror / server.BACKUP_MARKER).is_file())
+        self.assertFalse((self.store.data / server.SESSION_FILE).exists())
+        with make_server(self.store.data, 0):
+            pass
+
     def test_folder_backup_rejects_live_catalogs_and_foreign_backups(self):
         live = self.store.data
         for value in ("", "relative/folder", str(live), str(live / "inside"), str(live.parent)):
@@ -4819,6 +5477,22 @@ class DataSafetyTests(unittest.TestCase):
         with self.assertRaises(Problem):
             self.store.backup_target(str(unrelated))
         self.assertEqual(self.store.backup_target(str(self.root / "fresh")), (self.root / "fresh").resolve())
+
+    def test_folder_backup_rejects_a_data_link_into_the_live_catalog(self):
+        for index, destination in enumerate((self.store.data, self.store.files)):
+            with self.subTest(destination=destination):
+                target = self.root / f"linked backup {index}"
+                target.mkdir()
+                mirror = target / "data"
+                if os.name == "nt":
+                    result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(mirror), str(destination)],
+                                            timeout=5, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    mirror.symlink_to(destination, target_is_directory=True)
+                self.assertEqual(mirror.resolve(), destination.resolve())
+                with self.assertRaisesRegex(Problem, "备份文件夹不能是当前实验库"):
+                    self.store.backup_target(str(target))
 
     def test_backup_http_reports_progress_and_allows_one_backup_at_a_time(self):
         self.add("H-1", "a.csv", b"1,2\n")
