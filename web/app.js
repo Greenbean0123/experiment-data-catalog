@@ -931,7 +931,8 @@ function initialize() {
   const display = value => value === "" || value === null || value === undefined ? '<span class="muted">—</span>' : escape(value);
   const text = key => `<span data-i18n="${escape(key)}">${escape(t(key))}</span>`;
   const sizeText = size => size >= 1024 ** 3 ? `${(size / 1024 ** 3).toFixed(2)} GB` : size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : `${(size / 1024).toFixed(1)} KB`;
-  const statusTag = value => `<span class="status ${value === "待补全" ? "pending" : value === "待表征" ? "waiting" : ""}" data-i18n="${escape(value)}">${escape(t(value))}</span>`;
+  const statusClass = value => value === "待补全" ? "pending" : value === "已记录" ? "recorded" : value === "待表征" ? "waiting" : value === "已完成" ? "done" : "";
+  const statusTag = value => `<span class="status ${statusClass(value)}" data-i18n="${escape(value)}">${escape(t(value))}</span>`;
   const kindText = kind => `<span data-kind-label="${escape(kind)}">${escape(I18n.dataKind(kind, language))}</span>`;
   const fileTags = files => [...new Set(files.map(file => file.kind))].map(kind => `<span class="data-tag ${kind === "NMR" ? "nmr" : ""}">${kindText(kind)}</span>`).join("");
   let records = [], visible = [], selected = new Set(), archived = false, detailId = null;
@@ -1244,7 +1245,9 @@ function initialize() {
     for (const record of active) for (const file of record.files) fileCounts.set(file.kind, (fileCounts.get(file.kind) || 0) + 1);
     $("category-nav").innerHTML = kinds.map(value => {
       const label = I18n.dataKind(value, language), current = !workspaceView && !archived && kind === value;
-      return `<button class="nav-item ${current ? "active" : ""}" ${["XRD", "NMR"].includes(value) ? `id="${value.toLowerCase()}-view"` : ""} data-kind-view="${escape(value)}" aria-pressed="${current}" title="${escape(label)}" aria-label="${escape(label)}"><svg class="icon" aria-hidden="true"><use href="${({XRD: "#i-peaks", NMR: "#i-wave", TEM: "#i-scope", SEM: "#i-scope", DFT: "#i-cube", "其他": "#i-folder"})[value] || "#i-chart"}"/></svg><span>${escape(label)}</span><b>${fileCounts.get(value) || 0}</b></button>`;
+      const count = fileCounts.get(value) || 0;
+      const icon = ({XRD: "#i-peaks", NMR: "#i-wave", TEM: "#i-scope", SEM: "#i-sem", DFT: "#i-cube", "其他": "#i-folder"})[value] || "#i-chart";
+      return `<button class="nav-item ${current ? "active" : ""} ${count === 0 ? "is-zero" : ""}" ${["XRD", "NMR"].includes(value) ? `id="${value.toLowerCase()}-view"` : ""} data-kind-view="${escape(value)}" aria-pressed="${current}" title="${escape(label)}" aria-label="${escape(label)}"><svg class="icon" aria-hidden="true"><use href="${icon}"/></svg><span>${escape(label)}</span><b>${count}</b></button>`;
     }).join("");
     const f = filters();
     $("chart-filter").hidden = !chartCondition;
@@ -1263,6 +1266,7 @@ function initialize() {
     const groups = groupRecords(visible), datasets = groups.filter(group => group.dataset).length;
     $("result-count").textContent = !loaded ? t(loadError ? "读取失败" : "正在读取实验记录…") : t("{count} 个实验 · {samples} 条样品 · {datasets} 个资料集", {count: groups.length - datasets, samples: visible.length - datasets, datasets});
     $("selection-count").textContent = selected.size ? t("已选择 {count} 条", {count: selected.size}) : "";
+    document.querySelector(".list-bar")?.classList.toggle("has-selection", selected.size > 0);
     $("clear-selection").hidden = selected.size === 0;
     $("compare").disabled = selected.size < 2 || selected.size > 6;
     $("compare").title = t("对比最多 6 条样品；批量编辑最多 500 条。");
@@ -1416,10 +1420,9 @@ function initialize() {
       const files = group.records.reduce((sum, record) => sum + record.files.length, 0);
       const statuses = [...new Set(group.records.map(record => record.status))];
       const details = `${t("{count} 条样品", {count: group.records.length})} · ${files} ${t("文件")} · ${statuses.map(value => t(value)).join(" / ")}${!projectId ? " · " + projectLabel(group.projectId) : ""}`;
-      const nonPending = statuses.filter(value => value !== "待补全");
-      const flags = statuses.length === 1 && nonPending.length === 1
-        ? statusTag(nonPending[0])
-        : nonPending.map(value => `<span class="index-status-dot ${value === "待表征" ? "waiting" : ""}" title="${escape(t(value))}"></span>`).join("");
+      const flags = statuses.length === 1 && statuses[0] !== "待补全"
+        ? statusTag(statuses[0])
+        : statuses.map(value => `<span class="index-status-dot ${statusClass(value)}" title="${escape(t(value))}"></span>`).join("");
       return header + `<button class="experiment-index-item ${group.key === workspaceKey ? "active" : ""}" data-workspace-key="${escape(group.key)}" aria-current="${group.key === workspaceKey ? "true" : "false"}" title="${escape(group.number + " · " + details)}" aria-label="${escape(group.number + " · " + details)}"><strong>${escape(group.number)}</strong>${flags ? `<span class="index-statuses">${flags}</span>` : ""}${!projectId ? `<small>${escape(projectLabel(group.projectId))}</small>` : ""}<span class="index-count">${group.records.length}</span></button>`;
     }).join("");
     const activeItem = $("experiment-list").querySelector(".experiment-index-item.active");
@@ -1445,6 +1448,7 @@ function initialize() {
     $("workspace-open-record").disabled = !workspaceSample && group.records.length > 1;
     $("workspace-edit-record").disabled = $("workspace-open-record").disabled;
     $("workspace-edit-results").disabled = $("workspace-open-record").disabled;
+    $("workspace-edit-results").classList.toggle("is-hidden-multi", $("workspace-open-record").disabled);
     $("workspace-edit-help").hidden = !$("workspace-edit-record").disabled;
     const chosen = workspaceRecords();
     const statusScope = chosen.map(record => `${record.id}:${record.revision}`).join("|");
@@ -1691,8 +1695,8 @@ function initialize() {
     drawPlotHover(svg, state.xmin + (vx - state.L) / (state.R - state.L) * (state.xmax - state.xmin));
   }
 
-  function exportPlotSvg() {
-    if (!activePlot || !previewFile) return;
+  function activePlotExportSpec() {
+    if (!activePlot || !previewFile) return null;
     const group = currentWorkspaceGroup();
     const title = activePlot.multiple
       ? `${group?.number || previewFile.sample || ""} · ${t("叠加对比")}`
@@ -1701,21 +1705,71 @@ function initialize() {
       ? t("显示区间 {min}–{max}", {min: plotNumber(activePlot.xmin), max: plotNumber(activePlot.xmax)})
       : "";
     const svgText = buildStandalonePlotSvg(activePlot, {title, subtitle});
-    if (!svgText) return;
+    if (!svgText) return null;
     const stem = activePlot.multiple
       ? sanitizeExportFilename(`${group?.number || previewFile.sample || "spectrum"}_overlay`)
       : sanitizeExportFilename(`${previewFile.sample ? previewFile.sample + "_" : ""}${previewFile.name.replace(/\.[^.]+$/, "")}`);
-    const url = URL.createObjectURL(new Blob([svgText], {type: "image/svg+xml;charset=utf-8"}));
+    return {svgText, stem};
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `${stem}.svg`;
+    anchor.download = filename;
     anchor.hidden = true;
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
     const timer = setTimeout(() => URL.revokeObjectURL(url), 60000);
     timer?.unref?.();
+  }
+
+  function exportPlotSvg() {
+    const spec = activePlotExportSpec();
+    if (!spec) return;
+    triggerBlobDownload(new Blob([spec.svgText], {type: "image/svg+xml;charset=utf-8"}), `${spec.stem}.svg`);
     toast(t("已导出 SVG 谱图。"));
+  }
+
+  function exportPlotPng() {
+    const spec = activePlotExportSpec();
+    if (!spec) return;
+    const wMatch = spec.svgText.match(/\bwidth="(\d+(?:\.\d+)?)"/);
+    const hMatch = spec.svgText.match(/\bheight="(\d+(?:\.\d+)?)"/);
+    const baseW = Math.max(1, Math.round(Number(wMatch?.[1] || activePlot?.VW || 780)));
+    const baseH = Math.max(1, Math.round(Number(hMatch?.[1] || activePlot?.VH || 320)));
+    const scale = Math.min(2, 4096 / Math.max(baseW, baseH));
+    const fail = () => toast(t("导出 PNG 失败，请改用 SVG 导出。"));
+    try {
+      const bytes = new TextEncoder().encode(spec.svgText);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const dataUrl = `data:image/svg+xml;base64,${btoa(binary)}`;
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(baseW * scale));
+          canvas.height = Math.max(1, Math.round(baseH * scale));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return fail();
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(blob => {
+            if (!blob) return fail();
+            triggerBlobDownload(blob, `${spec.stem}.png`);
+            toast(t("已导出 PNG 谱图。"));
+          }, "image/png");
+        } catch { fail(); }
+      };
+      img.onerror = fail;
+      img.src = dataUrl;
+    } catch { fail(); }
   }
 
   function wavelengthControl(bragg) {
@@ -1904,9 +1958,9 @@ function initialize() {
         return options.normalize ? t("每条曲线按自身最小值–最大值缩放到 0–1；悬停可看原始值。") : t("原始数值，未平滑、未归一化。");
       };
       const plotActions = state => state
-        ? `<div class="plot-actions">${state.zoomed ? `<button type="button" class="plot-action-btn is-active" data-plot-reset-zoom>${escape(t("重置区间"))}</button>` : ""}<button type="button" class="plot-action-btn" data-plot-export-svg><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span>${escape(t("导出 SVG"))}</span></button></div>`
+        ? `<div class="plot-actions">${state.zoomed ? `<button type="button" class="plot-action-btn is-active" data-plot-reset-zoom>${escape(t("重置区间"))}</button>` : ""}<button type="button" class="plot-action-btn" data-plot-export-svg title="${escape(t("导出 SVG"))}"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span>${escape(t("导出 SVG"))}</span></button><button type="button" class="plot-action-btn" data-plot-export-png title="${escape(t("导出 PNG"))}"><svg class="icon" aria-hidden="true"><use href="#i-image"/></svg><span>${escape(t("导出 PNG"))}</span></button></div>`
         : "";
-      let plot = "";
+      let plot = "", headerActions = "";
       if (previewMode === "overlay") {
         syncOverlaySelection(file);
         const chosen = workspaceCsvFiles.filter(item => overlaySlots.has(item.id));
@@ -1931,12 +1985,13 @@ function initialize() {
         const rendered = series.length ? plotSvg(series, {stack: overlayLayout === "stack", ...options, xLabel, yLabel: series[0].yLabel, bragg, xRange: plotZoomRange}) : {html: `<p>${t("请至少勾选一条曲线。")}</p>`, state: null};
         if (rendered.state && !rendered.state.zoomed && plotZoomRange) plotZoomRange = null;
         activePlot = rendered.state;
+        headerActions = plotActions(rendered.state);
         const full = overlaySlots.size >= OVERLAY_MAX;
         const legend = workspaceCsvFiles.map(item => {
           const on = overlaySlots.has(item.id);
           return `<label class="overlay-item ${on ? "on" : ""}" title="${escape(item.name)}"><input type="checkbox" data-overlay-file="${escape(item.id)}" ${on ? "checked" : ""} ${!on && full ? "disabled" : ""}>${on ? `<i class="series-swatch series-bg-${overlaySlots.get(item.id)}"></i>` : `<i class="series-swatch empty"></i>`}<span>${escape(item.sample)}</span><small>${escape(item.name)}</small></label>`;
         }).join("");
-        plot = `<div class="overlay-controls"><div class="preview-switch" role="group" aria-label="${t("排列方式")}"><button data-overlay-layout="stack" aria-pressed="${overlayLayout === "stack"}">${t("堆叠")}</button><button data-overlay-layout="overlay" aria-pressed="${overlayLayout === "overlay"}">${t("重叠")}</button></div>${controls(options, hasFile, series.some(item => !item.fromFile), unit)}${wavelengthControl(bragg)}${plotActions(rendered.state)}</div>${warning}${previewMetadata(rendered.state, options)}${rendered.html}<fieldset class="overlay-legend"><legend>${t("曲线（{count} / 最多 {max} 条）", {count: overlaySlots.size, max: OVERLAY_MAX})}</legend>${legend}</fieldset><p class="field-help">${escape(helpFor(options, series.filter(item => item.fromFile).length, series.length, unit))}${skipped ? " " + escape(t("{count} 个文件无法绘图，已跳过。", {count: skipped})) : ""} ${escape(t("拖动横轴可放大区间，双击或点“重置区间”恢复全范围。"))}</p>`;
+        plot = `<div class="overlay-controls"><div class="preview-switch" role="group" aria-label="${t("排列方式")}"><button data-overlay-layout="stack" aria-pressed="${overlayLayout === "stack"}">${t("堆叠")}</button><button data-overlay-layout="overlay" aria-pressed="${overlayLayout === "overlay"}">${t("重叠")}</button></div>${controls(options, hasFile, series.some(item => !item.fromFile), unit)}${wavelengthControl(bragg)}</div>${warning}${previewMetadata(rendered.state, options)}${rendered.html}<fieldset class="overlay-legend"><legend>${t("曲线（{count} / 最多 {max} 条）", {count: overlaySlots.size, max: OVERLAY_MAX})}</legend>${legend}</fieldset><p class="field-help">${escape(helpFor(options, series.filter(item => item.fromFile).length, series.length, unit))}${skipped ? " " + escape(t("{count} 个文件无法绘图，已跳过。", {count: skipped})) : ""} ${escape(t("拖动横轴可放大区间，双击或点“重置区间”恢复全范围。"))}</p>`;
       } else if (previewMode === "plot") {
         const hasFile = aligned(data), options = resolve(hasFile);
         const line = curve(file, data, options, {slot: 0, tag: savedAxes ? `${curX},${curY}` : "", label: file.sample});
@@ -1945,10 +2000,11 @@ function initialize() {
         const rendered = plotSvg([line], {...options, xLabel, yLabel, bragg, xRange: plotZoomRange});
         if (rendered.state && !rendered.state.zoomed && plotZoomRange) plotZoomRange = null;
         activePlot = rendered.state;
-        plot = `<div class="overlay-controls">${axisPicker}${controls(options, hasFile, !fromFile, unit)}${wavelengthControl(bragg)}${plotActions(rendered.state)}</div>${previewMetadata(rendered.state, options)}${rendered.html}<p class="field-help">${escape(options.background || options.normalize ? helpFor(options, fromFile ? 1 : 0, 1, unit) : t("原始数值预览；未平滑、未归一化。"))} ${escape(t("拖动横轴可放大区间，双击或点“重置区间”恢复全范围。"))}</p>`;
+        headerActions = plotActions(rendered.state);
+        plot = `<div class="overlay-controls">${axisPicker}${controls(options, hasFile, !fromFile, unit)}${wavelengthControl(bragg)}</div>${previewMetadata(rendered.state, options)}${rendered.html}<p class="field-help">${escape(options.background || options.normalize ? helpFor(options, fromFile ? 1 : 0, 1, unit) : t("原始数值预览；未平滑、未归一化。"))} ${escape(t("拖动横轴可放大区间，双击或点“重置区间”恢复全范围。"))}</p>`;
       }
       const modes = [["plot", "曲线图"], ...(canOverlay ? [["overlay", "叠加对比"]] : []), ["table", "数值表"]];
-      area.innerHTML = `<div class="preview-switch" role="group" aria-label="${t("数据预览")}">${modes.map(([mode, label]) => `<button data-preview-mode="${mode}" aria-controls="preview-${mode === "table" ? "table" : "plot"}" aria-pressed="${previewMode === mode}">${t(label)}</button>`).join("")}</div><div id="preview-plot" class="preview-panel" ${previewMode === "table" ? "hidden" : ""}>${plot}</div><div id="preview-table" class="preview-panel" ${previewMode !== "table" ? "hidden" : ""}>${table}</div>`;
+      area.innerHTML = `<div class="preview-header-row"><div class="preview-switch" role="group" aria-label="${t("数据预览")}">${modes.map(([mode, label]) => `<button data-preview-mode="${mode}" aria-controls="preview-${mode === "table" ? "table" : "plot"}" aria-pressed="${previewMode === mode}">${t(label)}</button>`).join("")}</div>${headerActions}</div><div id="preview-plot" class="preview-panel" ${previewMode === "table" ? "hidden" : ""}>${plot}</div><div id="preview-table" class="preview-panel" ${previewMode !== "table" ? "hidden" : ""}>${table}</div>`;
     } catch (error) { if (version === previewVersion) area.textContent = I18n.translateError(error.message, language); }
   }
 
@@ -2529,6 +2585,30 @@ function initialize() {
       $(jump.dataset.editorJump)?.scrollIntoView({behavior: "smooth", block: "start"});
     }
   });
+  let editorSpyRaf = 0;
+  function syncEditorNavSpy() {
+    editorSpyRaf = 0;
+    const dlg = $("editor"), nav = $("editor-nav");
+    if (!dlg?.open || !nav) return;
+    const body = dlg.querySelector(".dialog-body");
+    const buttons = [...nav.querySelectorAll("[data-editor-jump]")];
+    if (!body || !buttons.length) return;
+    const bodyRect = body.getBoundingClientRect();
+    const navH = nav.getBoundingClientRect().height || 0;
+    const anchor = bodyRect.top + navH + 28;
+    let activeId = buttons[0].dataset.editorJump;
+    for (const btn of buttons) {
+      const sec = $(btn.dataset.editorJump);
+      if (!sec || sec.hidden) continue;
+      if (sec.getBoundingClientRect().top <= anchor) activeId = btn.dataset.editorJump;
+    }
+    for (const btn of buttons) {
+      btn.setAttribute("aria-current", btn.dataset.editorJump === activeId ? "true" : "false");
+    }
+  }
+  $("editor")?.querySelector(".dialog-body")?.addEventListener("scroll", () => {
+    if (!editorSpyRaf) editorSpyRaf = requestAnimationFrame(syncEditorNavSpy);
+  }, {passive: true});
   $("editor-solvents").addEventListener("click", event => {
     const button = event.target.closest("[data-delete-solvent]");
     if (button) deleteConditionOption("solvent", button.dataset.deleteSolvent);
@@ -5412,14 +5492,58 @@ function initialize() {
     applyTheme();
   });
   function syncSidebar() {
-    $("toggle-sidebar").setAttribute("aria-expanded", String(!document.body.classList.contains("sidebar-collapsed")));
+    const collapsed = document.body.classList.contains("sidebar-collapsed");
+    $("toggle-sidebar").setAttribute("aria-expanded", String(!collapsed));
+    const backdrop = $("sidebar-backdrop");
+    if (backdrop) backdrop.classList.toggle("is-open", !collapsed && mobileNavQuery.matches);
   }
-  if (matchMedia("(max-width: 720px)").matches) document.body.classList.add("sidebar-collapsed");
+  const mobileNavQuery = matchMedia("(max-width: 720px)");
+  if (mobileNavQuery.matches) document.body.classList.add("sidebar-collapsed");
+  mobileNavQuery.addEventListener?.("change", event => {
+    if (event.matches) document.body.classList.add("sidebar-collapsed");
+    syncSidebar();
+  });
   syncSidebar();
   $("toggle-sidebar").addEventListener("click", () => {
     document.body.classList.toggle("sidebar-collapsed");
     syncSidebar();
   });
+  $("sidebar-backdrop")?.addEventListener("click", () => {
+    document.body.classList.add("sidebar-collapsed");
+    syncSidebar();
+  });
+  $("sidebar")?.addEventListener("click", event => {
+    const btn = event.target.closest?.(".nav-item[aria-haspopup='dialog']");
+    if (btn && mobileNavQuery.matches) {
+      document.body.classList.add("sidebar-collapsed");
+      syncSidebar();
+    }
+  });
+  $("sidebar-config-group")?.querySelector("summary")?.addEventListener("click", event => {
+    if (document.body.classList.contains("sidebar-collapsed") && !mobileNavQuery.matches) {
+      event.preventDefault();
+      document.body.classList.remove("sidebar-collapsed");
+      $("sidebar-config-group").open = true;
+      syncSidebar();
+    }
+  });
+  function applyWorkspaceConditionsCollapsed(collapsed) {
+    const card = $("workspace-conditions-card"), btn = $("toggle-workspace-conditions"), label = $("workspace-cond-toggle-label");
+    if (!card || !btn) return;
+    card.classList.toggle("conditions-collapsed", collapsed);
+    btn.setAttribute("aria-expanded", String(!collapsed));
+    const key = collapsed ? "展开条件" : "收起条件";
+    if (label) { label.dataset.i18n = key; label.textContent = t(key); }
+  }
+  try { applyWorkspaceConditionsCollapsed(localStorage.getItem("catalog-workspace-cond-collapsed") === "1"); } catch {}
+  $("toggle-workspace-conditions")?.addEventListener("click", () => {
+    const next = !$("workspace-conditions-card")?.classList.contains("conditions-collapsed");
+    applyWorkspaceConditionsCollapsed(next);
+    try { localStorage.setItem("catalog-workspace-cond-collapsed", next ? "1" : "0"); } catch {}
+  });
+  $("shortcuts-button")?.addEventListener("click", () => showModalDialog($("shortcuts-dialog")));
+  $("close-shortcuts")?.addEventListener("click", () => $("shortcuts-dialog")?.close());
+  $("shortcuts-done")?.addEventListener("click", () => $("shortcuts-dialog")?.close());
   // URL hash keeps the current view so refresh, back/forward and bookmarks work: #/records, #/kind/XRD, #/workspace/default/XY-II-268?sample=<id>
   function currentRoute() {
     if (workspaceView) {
@@ -5588,9 +5712,24 @@ function initialize() {
   $("global-results").addEventListener("click", event => chooseGlobal(event.target.closest("[data-global-key]")?.dataset.globalKey));
   $("global-search").addEventListener("blur", closeGlobal);
   document.addEventListener("keydown", event => {
-    if (document.querySelector("dialog[open]")) return;
+    const openDlg = document.querySelector("dialog[open]");
+    if (event.key === "Escape" && !openDlg && mobileNavQuery.matches && !document.body.classList.contains("sidebar-collapsed")) {
+      document.body.classList.add("sidebar-collapsed");
+      syncSidebar();
+      $("toggle-sidebar").focus();
+      return;
+    }
     const typing = event.target.closest?.("input, textarea, select, [contenteditable]");
-    if (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") || (event.key === "/" && !typing && !document.querySelector("dialog[open]"))) {
+    if (event.key === "?" && !event.ctrlKey && !event.metaKey && !event.altKey && !typing) {
+      const dlg = $("shortcuts-dialog");
+      if (dlg && (!openDlg || openDlg === dlg)) {
+        event.preventDefault();
+        if (dlg.open) dlg.close(); else showModalDialog(dlg);
+        return;
+      }
+    }
+    if (openDlg) return;
+    if (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") || (event.key === "/" && !typing)) {
       event.preventDefault();
       $("global-search").focus();
       $("global-search").select();
@@ -5676,6 +5815,7 @@ function initialize() {
       return rerenderPreview(".csv-plot");
     }
     if (event.target.closest("[data-plot-export-svg]")) return exportPlotSvg();
+    if (event.target.closest("[data-plot-export-png]")) return exportPlotPng();
   });
   $("workspace-preview").addEventListener("change", event => {
     if (event.target.matches("[data-preview-axis]") && previewFile) {

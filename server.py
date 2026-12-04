@@ -2,6 +2,7 @@
 import argparse
 import csv
 import errno
+import gzip
 import hashlib
 import io
 import json
@@ -21,6 +22,7 @@ import uuid
 import webbrowser
 import zipfile
 import zlib
+from collections import OrderedDict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPConnection, HTTPException
@@ -48,6 +50,9 @@ RESULT_LIST_ERROR = "物相和形貌各最多 20 项，每项最多 80 个字符
 MAX_FILE = 256 * 1024 * 1024
 MAX_TEXT_PREVIEW = 5 * 1024 * 1024
 MAX_PREVIEW_ROWS = 20000
+MAX_PREVIEW_CACHE_ENTRIES = 32
+MAX_PREVIEW_CACHE_BYTES = 16 * 1024 * 1024
+MAX_CACHED_PREVIEW = 4 * 1024 * 1024
 MAX_DOCUMENT_PREVIEW = 64 * 1024 * 1024
 INVALID_PREVIEW_COLUMNS = "请选择有效且不同的 X/Y 列。"
 MAX_EXPORT_BODY = 4 * 1024 * 1024
@@ -656,8 +661,7 @@ def decode_table_text(data):
     return source
 
 
-def csv_record_rows(data, *, preview=False):
-    source = decode_table_text(data)
+def csv_delimiter(source, *, preview=False):
     best, delimiter = (0, 0), ","
     for candidate in (",", ";", "\t"):
         reader = csv.reader(io.StringIO(source, newline=""), delimiter=candidate, strict=True)
@@ -671,7 +675,12 @@ def csv_record_rows(data, *, preview=False):
             score = (widths.count(widths[0]), widths[0])
             if score > best:
                 best, delimiter = score, candidate
-    return enumerate(csv.reader(io.StringIO(source, newline=""), delimiter=delimiter, strict=not preview))
+    return delimiter
+
+
+def csv_record_rows(data):
+    source = decode_table_text(data)
+    return enumerate(csv.reader(io.StringIO(source, newline=""), delimiter=csv_delimiter(source), strict=True))
 
 
 def preview_number(cell, invalid=math.nan):
@@ -685,8 +694,28 @@ def spectrum_row(line, delimiter):
     return next(csv.reader([line], delimiter=delimiter)) if delimiter else line.split()
 
 
-def spectrum_numeric_row(row):
-    return sum(preview_number(cell, None) is not None for cell in row) >= 2
+def spectrum_numeric_columns(row):
+    return {index for index, cell in enumerate(row) if preview_number(cell, None) is not None}
+
+
+def has_spectrum_segment(lines, delimiters, comments, label_shape):
+    previous_labeled = False
+    for line in lines:
+        if not line or line.startswith(comments):
+            continue
+        labeled = False
+        for delimiter in delimiters:
+            row = spectrum_row(line, delimiter)
+            columns = spectrum_numeric_columns(row)
+            if len(columns) >= 2:
+                if len(columns) == sum(bool(cell.strip()) for cell in row):
+                    return True
+                if (delimiter, len(row), columns) == label_shape:
+                    if previous_labeled:
+                        return True
+                    labeled = True
+        previous_labeled = labeled
+    return False
 
 
 def spectrum_text_rows(source):
@@ -702,19 +731,20 @@ def spectrum_text_rows(source):
             previous = line
             continue
         if pending:
-            delimiter, header, first = pending
+            delimiter, header, first, first_columns = pending
             row = spectrum_row(line, delimiter)
-            if len(row) == len(first) and spectrum_numeric_row(row):
+            columns = first_columns & spectrum_numeric_columns(row)
+            if len(row) == len(first) and len(columns) >= 2:
                 rows = [first, row]
                 for line in lines:
                     if not line or line.startswith(comments):
                         continue
                     row = spectrum_row(line, delimiter)
-                    if len(row) != len(first) or not spectrum_numeric_row(row):
+                    columns &= spectrum_numeric_columns(row)
+                    if len(row) != len(first) or len(columns) < 2:
                         tail = islice(chain((line,), lines), MAX_PREVIEW_ROWS + 50)
-                        multi_segment = any(spectrum_numeric_row(spectrum_row(rest, split))
-                                            for rest in tail if rest and not rest.startswith(comments) for split in delimiters)
-                        return header, rows, multi_segment
+                        shape = (delimiter, len(first), first_columns)
+                        return header, rows, has_spectrum_segment(tail, delimiters, comments, shape)
                     rows.append(row)
                     if len(rows) > MAX_PREVIEW_ROWS:
                         raise Problem("文本数据超过 20000 行，请下载查看。", 413)
@@ -722,14 +752,15 @@ def spectrum_text_rows(source):
         pending = None
         for delimiter in delimiters:
             row = spectrum_row(line, delimiter)
-            if spectrum_numeric_row(row):
+            columns = spectrum_numeric_columns(row)
+            if len(columns) >= 2:
                 heading = re.sub(r"^(?:[#%;]+|//)\s*", "", previous)
                 header = spectrum_row(heading, delimiter) if heading else []
                 is_header = len(header) == len(row) and all(cell.strip() and preview_number(cell, None) is None for cell in header)
-                pending = delimiter, header if is_header else None, row
+                pending = delimiter, header if is_header else None, row, columns
                 if fallback is None:
                     fallback = pending
-                else:
+                elif len(columns) == len(row):
                     multiple_candidates = True
                 break
         previous = line
@@ -743,24 +774,37 @@ def preview_table_columns(header, data_rows):
     return width, numeric_columns
 
 
+def preview_delimited_table(source, delimiter):
+    reader = csv.reader(io.StringIO(source, newline=""), delimiter=delimiter)
+    rows = list(islice((row for row in reader if any(cell.strip() for cell in row)), MAX_PREVIEW_ROWS + 2))
+    header = None
+    if rows and len(rows[0]) >= 2 and all(cell.strip() and preview_number(cell, None) is None for cell in rows[0][:2]):
+        header = rows[0]
+    data_rows = rows[1:] if header is not None else rows
+    return header, data_rows, *preview_table_columns(header, data_rows)
+
+
 def text_file_preview(data, delimiter_table, x_col, y_col):
-    header, multi_segment = None, False
+    source, multi_segment = decode_table_text(data), False
     if delimiter_table:
-        rows = [row for _, row in islice((entry for entry in csv_record_rows(data, preview=True)
-                                         if any(cell.strip() for cell in entry[1])), MAX_PREVIEW_ROWS + 2)]
-        if rows and len(rows[0]) >= 2 and all(cell.strip() and preview_number(cell, None) is None for cell in rows[0][:2]):
-            header = rows[0]
-        data_rows = rows[1:] if header is not None else rows
+        delimiter = csv_delimiter(source, preview=True)
+        header, data_rows, width, numeric_columns = preview_delimited_table(source, delimiter)
+        if delimiter != ";" and len(numeric_columns) < 2 and ";" in source:
+            semicolon_table = preview_delimited_table(source, ";")
+            if len(semicolon_table[3]) >= 2:
+                header, data_rows, width, numeric_columns = semicolon_table
+        if len(numeric_columns) < 2:
+            spec_header, spec_data, multi_segment = spectrum_text_rows(source)
+            spec_width, spec_numeric = preview_table_columns(spec_header, spec_data)
+            if len(spec_numeric) >= 2:
+                header, data_rows, width, numeric_columns = spec_header, spec_data, spec_width, spec_numeric
     else:
-        header, data_rows, multi_segment = spectrum_text_rows(decode_table_text(data))
-    width, numeric_columns = preview_table_columns(header, data_rows)
-    if delimiter_table and len(numeric_columns) < 2:
-        spec_header, spec_data, multi_segment = spectrum_text_rows(decode_table_text(data))
-        spec_width, spec_numeric = preview_table_columns(spec_header, spec_data)
-        if len(spec_numeric) >= 2:
-            header, data_rows, width, numeric_columns = spec_header, spec_data, spec_width, spec_numeric
+        header, data_rows, multi_segment = spectrum_text_rows(source)
+        width, numeric_columns = preview_table_columns(header, data_rows)
     if len(data_rows) > MAX_PREVIEW_ROWS:
         raise Problem("文本数据超过 20000 行，请下载查看。", 413)
+    if header is not None:
+        header[0] = header[0].lstrip("\ufeff")
     rows = [header, *data_rows] if header is not None else data_rows
     names = [cell.strip().lstrip("#") for cell in header] if header is not None else []
     columns = [(names[index] if index < len(names) else "") or str(index + 1) for index in range(width)]
@@ -1243,6 +1287,9 @@ class Store:
         self.lock = threading.RLock()
         self.backup_guard = threading.Lock()
         self.file_copy_lock = threading.Lock()
+        self.preview_cache_lock = threading.Lock()
+        self.preview_cache = OrderedDict()
+        self.preview_cache_bytes = 0
         self.backup_state_lock = threading.Lock()
         self.backup_progress = {"state": "idle"}
         self.backup_worker = None
@@ -3011,19 +3058,18 @@ class Store:
             raise Problem("目标类别存在同一样品的同名附件，未作任何更改。请选择其他类别。", 409)
 
     def preview(self, file_id, x_col=None, y_col=None):
-        path, name = self.file(file_id)
+        content, key = self.preview_content(file_id, x_col, y_col)
+        return json.loads(content) if key is not None else content
+
+    def preview_content(self, file_id, x_col, y_col):
+        path, file = self.file_details(file_id)
+        name = file["name"]
         suffix = Path(name).suffix.lower()
         if suffix in (".csv", ".tsv", ".txt", ".xy", ".asc"):
-            with path.open("rb") as stream:
-                if os.fstat(stream.fileno()).st_size > MAX_TEXT_PREVIEW:
-                    raise Problem("文本数据预览上限为 5 MB，请下载查看。", 413)
-                data = stream.read(MAX_TEXT_PREVIEW + 1)
-            if len(data) > MAX_TEXT_PREVIEW:
-                raise Problem("文本数据预览上限为 5 MB，请下载查看。", 413)
-            try:
-                return text_file_preview(data, suffix in (".csv", ".tsv"), x_col, y_col)
-            except (ValueError, csv.Error) as exc:
-                raise Problem("暂时无法预览此文本数据的编码或格式，请下载查看。") from exc
+            if any(axis is not None and type(axis) is not int for axis in (x_col, y_col)):
+                raise Problem(INVALID_PREVIEW_COLUMNS)
+            key = (file_id, file["sha256"], file["size"], suffix, x_col, y_col)
+            return self.cached_text_preview(path, key), key
         with path.open("rb") as stream:
             magic = stream.read(12)
             size = os.fstat(stream.fileno()).st_size
@@ -3041,8 +3087,35 @@ class Store:
         if mime in ("image/tiff", "application/pdf") and size > MAX_DOCUMENT_PREVIEW:
             raise Problem("TIFF / PDF 预览上限为 64 MB，请下载查看。", 413)
         if mime == "application/pdf":
-            return {"path": path, "mime": mime, "name": name}
-        return path, mime
+            return {"path": path, "mime": mime, "name": name}, None
+        return (path, mime), None
+
+    def cached_text_preview(self, path, key):
+        with self.preview_cache_lock:
+            cached = self.preview_cache.get(key)
+            if cached is not None:
+                self.preview_cache.move_to_end(key)
+                return cached
+        with path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size > MAX_TEXT_PREVIEW:
+                raise Problem("文本数据预览上限为 5 MB，请下载查看。", 413)
+            source = stream.read(MAX_TEXT_PREVIEW + 1)
+        if len(source) > MAX_TEXT_PREVIEW:
+            raise Problem("文本数据预览上限为 5 MB，请下载查看。", 413)
+        _, _, _, suffix, x_col, y_col = key
+        try:
+            preview = text_file_preview(source, suffix in (".csv", ".tsv"), x_col, y_col)
+        except (ValueError, csv.Error) as exc:
+            raise Problem("暂时无法预览此文本数据的编码或格式，请下载查看。") from exc
+        data = json.dumps(preview, ensure_ascii=False).encode("utf-8")
+        if len(data) <= min(MAX_CACHED_PREVIEW, MAX_PREVIEW_CACHE_BYTES):
+            with self.preview_cache_lock:
+                self.preview_cache_bytes += len(data) - len(self.preview_cache.pop(key, b""))
+                self.preview_cache[key] = data
+                while len(self.preview_cache) > MAX_PREVIEW_CACHE_ENTRIES or self.preview_cache_bytes > MAX_PREVIEW_CACHE_BYTES:
+                    _, evicted = self.preview_cache.popitem(last=False)
+                    self.preview_cache_bytes -= len(evicted)
+        return data
 
     def save(self, payload, record_id=None):
         if not isinstance(payload, dict):
@@ -3843,14 +3916,18 @@ class Store:
             except OSError as exc:
                 logging.getLogger(__name__).warning("无法移出无记录的附件副本 %s: %s", path.name, exc)
 
-    def file(self, file_id, *, include_kind=False):
+    def file_details(self, file_id):
         with self.connect() as db:
-            row = db.execute("SELECT id, name, kind FROM files WHERE id=?", (file_id,)).fetchone()
+            row = db.execute("SELECT id, name, kind, size, sha256 FROM files WHERE id=?", (file_id,)).fetchone()
         if not row:
             raise Problem("附件不存在。", 404)
         path = self.files / row["id"]
         if not path.is_file():
             raise Problem("附件文件缺失，请检查数据目录或备份。", 404)
+        return path, row
+
+    def file(self, file_id, *, include_kind=False):
+        path, row = self.file_details(file_id)
         if include_kind:
             return path, row["name"], row["kind"]
         return path, row["name"]
@@ -3862,29 +3939,37 @@ class Store:
                 or any(not re.fullmatch(r"[a-f0-9]{32}", key) for key in ids)):
             raise Problem("Select experiments to export." if english else "请选择要导出的实验。")
         with self.file_copy_lock:
-            with self.lock:
+            with self.lock, self.connect() as db:
                 self.local_catalog()
                 prefixes = self.grouping_prefixes
-                records = self.list()
-            by_id = {record["id"]: record for record in records if not is_dataset(record)}
-            if any(key not in by_id or by_id[key]["revision"] != version for key, version in zip(ids, revisions)):
-                raise Problem(stale, 409)
-
-            def group(record):
-                return record["project_id"], experiment_key(record["experiment_no"], prefixes), record["archived"]
-
-            groups = {group(by_id[key]) for key in ids}
-            if {key for key, record in by_id.items() if group(record) in groups} != set(ids):
-                raise Problem(stale, 409)
-            selected = {key: by_id[key] for key in ids}
-            linked, rows, files = {}, [], []
-            for record in selected.values():
-                parent_id = record.get("lab_data", {}).get("parent_id")
-                while parent_id and parent_id not in selected and parent_id not in linked:
-                    parent = by_id[parent_id]
-                    linked[parent_id] = {key: parent[key] for key in ("id", "sample_id", "experiment_no", "project_id")}
-                    parent_id = parent.get("lab_data", {}).get("parent_id")
-                    linked[parent["id"]]["parent_id"] = parent_id
+                selected = {row["id"]: row for row in self.list(ids=ids, db=db) if not is_dataset(row)}
+                if any(key not in selected or selected[key]["revision"] != version for key, version in zip(ids, revisions)):
+                    raise Problem(stale, 409)
+                groups = {(row["project_id"], record_experiment_key(row, prefixes), row["archived"])
+                          for row in selected.values()}
+                siblings = set()
+                for project, archived in {(project, archived) for project, _, archived in groups}:
+                    for row in db.execute("""SELECT id, sample_id, project_id, experiment_no, archived, series, notes
+                                           FROM experiments WHERE project_id=? AND archived=?""", (project, archived)):
+                        if not is_dataset(row) and (project, record_experiment_key(row, prefixes), archived) in groups:
+                            siblings.add(row["id"])
+                if siblings != set(ids):
+                    raise Problem(stale, 409)
+                linked = {}
+                for key in ids:
+                    parent_id = selected[key].get("lab_data", {}).get("parent_id")
+                    while parent_id and parent_id not in selected and parent_id not in linked:
+                        parent = db.execute("""SELECT id, sample_id, experiment_no, project_id, lab_data, series, notes
+                                              FROM experiments WHERE id=?""", (parent_id,)).fetchone()
+                        if parent is None or is_dataset(parent):
+                            break
+                        parent_id = json.loads(parent["lab_data"]).get("parent_id")
+                        linked[parent["id"]] = {"id": parent["id"], "sample_id": parent["sample_id"],
+                                                "experiment_no": parent["experiment_no"] or experiment_number(parent["sample_id"]),
+                                                "project_id": parent["project_id"], "parent_id": parent_id}
+            rows, files = [], []
+            for key in ids:
+                record = selected[key]
                 portable_files = []
                 for file in record["files"]:
                     path = self.files / file["id"]
@@ -4343,10 +4428,41 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def send_json(self, value, status=200, *, headers=()):
-        data = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        data = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode("utf-8")
+        if len(data) >= 4096:
+            vary = {field.strip().lower(): field.strip() for name, value in headers if name.lower() == "vary"
+                    for field in value.split(",") if field.strip()}
+            vary.setdefault("accept-encoding", "Accept-Encoding")
+            headers = tuple((name, value) for name, value in headers if name.lower() != "vary") + (
+                ("Vary", "*" if "*" in vary else ", ".join(vary.values())),)
+            if self.accepts_gzip():
+                compressed = gzip.compress(data, compresslevel=5)
+                if len(compressed) < len(data):
+                    data = compressed
+                    headers = tuple((name, "W/" + value.removeprefix("W/") if name.lower() == "etag" else value)
+                                    for name, value in headers) + (("Content-Encoding", "gzip"),)
         self.send_headers(status, "application/json; charset=utf-8", len(data), headers=headers)
         if self.command != "HEAD":
             self.wfile.write(data)
+
+    def accepts_gzip(self):
+        for value in self.headers.get_all("Accept-Encoding", ()):
+            for entry in value.split(","):
+                coding, separator, parameters = entry.partition(";")
+                if coding.strip().lower() != "gzip":
+                    continue
+                quality = re.fullmatch(r"\s*q\s*=\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\s*", parameters, re.I)
+                if not separator or (quality and float(quality[1]) > 0):
+                    return True
+        return False
+
+    def json_etag_headers(self, etag):
+        return (("ETag", "W/" + etag if self.accepts_gzip() else etag), ("Vary", "Accept-Encoding"))
+
+    def etag_matches(self, etag):
+        tags = {part.strip().removeprefix("W/") for value in self.headers.get_all("If-None-Match", ())
+                for part in value.split(",")}
+        return "*" in tags or etag in tags
 
     def send_file(self, path, content_type, filename=None, *, status=200, pdf_preview=False):
         with path.open("rb") as stream:
@@ -4392,10 +4508,8 @@ class Handler(BaseHTTPRequestHandler):
             backup, onboarding = store.backup_status(db), store.onboarding(db)
             demo_project_id = store.setting(db, "demo_project_id")
             etag = store.experiments_etag(db, self.server.instance, backup, onboarding, demo_project_id, compact=compact)
-            headers = (("ETag", etag),)
-            tags = {part.strip().removeprefix("W/") for value in self.headers.get_all("If-None-Match", [])
-                    for part in value.split(",")}
-            if "*" in tags or etag in tags:
+            headers = self.json_etag_headers(etag)
+            if self.etag_matches(etag):
                 result = None
             else:
                 templates = store.template_versions(db)
@@ -4502,6 +4616,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         path, store = self.route, self.server.store
+        read_request = self.command in ("GET", "HEAD")
         if self.command != "GET":
             if (self.headers.get("Origin") not in {"http://" + host for host in self.allowed_hosts}
                     or self.headers.get("X-Catalog-Local") != "1"
@@ -4509,12 +4624,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("请从本机实验数据目录页面操作。", 403)
         query = parse_qs(self.url.query, keep_blank_values=path.endswith("/preview") or path == "/api/export.csv" or
                          (self.command == "POST" and path.endswith("/files")))
-        if path == "/api/local-catalog" and self.command == "GET":
+        if path == "/api/local-catalog" and read_request:
             return self.send_json(store.get_local_catalog())
         if path == "/api/local-catalog" and self.command == "PUT":
             return self.send_json(store.save_local_catalog(self.json_body(MAX_CATALOG_JSON)))
         settings_match = re.fullmatch(r"/api/projects/([^/]+)/settings", path)
-        if settings_match and self.command == "GET":
+        if settings_match and read_request:
             return self.send_json(store.get_project_settings(settings_match[1]))
         if settings_match and self.command == "PUT":
             return self.send_json(store.save_project_settings(settings_match[1], self.json_body()))
@@ -4523,8 +4638,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(store.rename_project(project_match[1], self.json_body()))
         if project_match and self.command == "DELETE":
             return self.send_json(store.delete_project(project_match[1]))
-        if self.command == "GET":
-            if path == "/":
+        if read_request:
+            if path == "/" and (self.scoped or self.command == "GET"):
                 if self.scoped:
                     return self.send_file(ROOT / "web" / "index.html", "text/html; charset=utf-8")
                 return self.root_page(self.url.query)
@@ -4546,7 +4661,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.locked_page()
             if path == "/api/health":
                 return self.send_json({"app": APP_ID, "version": 1, "workspace": str(store.data.resolve())})
-            if path == "/api/source.zip":
+            if path == "/api/source.zip" and self.command == "GET":
                 from package_app import PACKAGE_NAME, write_source_zip
                 with tempfile.TemporaryDirectory() as folder:
                     archive_path = Path(folder) / (PACKAGE_NAME + "-source.zip")
@@ -4586,28 +4701,33 @@ class Handler(BaseHTTPRequestHandler):
                             if value is not None and not re.fullmatch(r"-?[0-9]{1,10}", value):
                                 raise Problem(INVALID_PREVIEW_COLUMNS)
                             axes.append(int(value) if value is not None else None)
-                        preview = store.preview(file_id, *axes)
+                        preview, key = store.preview_content(file_id, *axes)
+                        if key is not None:
+                            digest = hashlib.sha256(json.dumps((self.server.instance, key)).encode("utf-8")).hexdigest()
+                            etag = f'"{digest}"'
+                            headers = self.json_etag_headers(etag)
+                            if self.etag_matches(etag):
+                                return self.send_headers(304, None, None, headers=headers)
+                            return self.send_json(preview, headers=headers)
                         if isinstance(preview, dict):
-                            if "path" in preview:
-                                return self.send_file(preview["path"], preview["mime"], preview["name"], pdf_preview=True)
-                            return self.send_json(preview)
+                            return self.send_file(preview["path"], preview["mime"], preview["name"], pdf_preview=True)
                         return self.send_file(*preview)
                     file_path, name = store.file(file_id)
                     return self.send_file(file_path, "application/octet-stream", name)
                 except FileNotFoundError:
                     raise Problem("附件文件缺失，请检查数据目录或备份。", 404)
-            if path == "/api/export.csv":
+            if path == "/api/export.csv" and self.command == "GET":
                 lang = query.get("lang", ["zh"])[0]
                 if lang not in ("zh", "en"):
                     raise Problem("不支持的导出语言。")
                 return self.send_export(query.get("ids", [""])[0].split(","), lang)
-            if path == "/api/experiments/share.zip":
+            if path == "/api/experiments/share.zip" and self.command == "GET":
                 lang = query.get("lang", ["zh"])[0]
                 revisions = query.get("revisions", [""])[0].split(",")
                 if any(not re.fullmatch(r"[1-9][0-9]{0,14}", version) for version in revisions):
                     raise Problem("Select experiments to export." if lang == "en" else "请选择要导出的实验。")
                 return self.send_share(query.get("ids", [""])[0].split(","), list(map(int, revisions)), lang)
-            if path == "/api/backup.zip":
+            if path == "/api/backup.zip" and self.command == "GET":
                 if not store.backup_guard.acquire(blocking=False):
                     raise Problem("已有备份正在进行，请等待完成。", 409)
                 try:
@@ -4748,7 +4868,8 @@ class Handler(BaseHTTPRequestHandler):
                     and "text/html" in self.headers.get("Accept", "")):
                 message = str(exc).encode("utf-8")
                 self.send_headers(exc.status, "text/plain; charset=utf-8", len(message))
-                self.wfile.write(message)
+                if self.command != "HEAD":
+                    self.wfile.write(message)
                 return
             self.send_json({"error": str(exc), **exc.details}, exc.status)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):

@@ -24,6 +24,7 @@ from server import SCHEMA_VERSION, DataDirInUse, DataDirLock, SESSION_FILE, laun
 TITLE = "实验数据目录 · Experiment Data Catalog"
 PORT = 0
 DESKTOP_SETTINGS = "desktop-settings.json"
+MIN_WINDOW_SIZE = (780, 560)
 MAX_LOG_SIZE = 5 * 1024 * 1024
 TOOLBOX_TOOLS = {"xrd": "xrd", "tem": "tem", "sem": "tem", "uv-vis": "uvvis", "uvvis": "uvvis", "nmr": "nmr"}
 BLOCKED_ATTACHMENT_SUFFIXES = frozenset("""
@@ -45,14 +46,77 @@ def local_state_dir():
     return (Path(local) if local else Path.home() / "AppData" / "Local") / "ExperimentDataCatalog"
 
 
-def read_desktop_settings(state):
+def read_desktop_settings(state, *, updating=False):
     try:
         settings = json.loads((state / DESKTOP_SETTINGS).read_text(encoding="utf-8"))
         if isinstance(settings, dict):
             return settings
-    except (OSError, ValueError, RecursionError):
+    except (FileNotFoundError, ValueError, RecursionError):
         pass
+    except OSError:
+        if updating:
+            raise
     return {}
+
+
+def update_desktop_settings(state, changes):
+    import msvcrt
+
+    state.mkdir(parents=True, exist_ok=True)
+    path = state / DESKTOP_SETTINGS
+    # The lock stays on the same file when another desktop window replaces the settings.
+    with path.with_suffix(".lock").open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            data = {**read_desktop_settings(state, updating=True), **changes}
+            with prepare_file_replacement(path, json.dumps(data, ensure_ascii=False).encode("utf-8")) as part:
+                os.replace(part, path)
+        finally:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def preferred_window_background():
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            light, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            if light == 0:
+                return "#1c1e22"
+    except (ImportError, OSError):
+        pass
+    return "#ffffff"
+
+
+def window_dimensions(width, height):
+    def dimension(value, default, lower, upper):
+        return max(lower, min(upper, value)) if type(value) is int else default
+
+    return dimension(width, 1280, MIN_WINDOW_SIZE[0], 3840), dimension(height, 850, MIN_WINDOW_SIZE[1], 2160)
+
+
+def save_window_geometry(state, window):
+    native = getattr(window, "native", None)
+    placement = str(native.WindowState) if native is not None else ""
+    if placement not in ("Normal", "Maximized", "Minimized"):
+        return
+    bounds = native.Size if placement == "Normal" else native.RestoreBounds
+    # WinForms bounds are physical pixels. pywebview takes logical pixels at startup.
+    scale = native._scale
+    if not scale:
+        return
+    width, height = int(bounds.Width / scale), int(bounds.Height / scale)
+    if width <= 0 or height <= 0:
+        return
+    width, height = window_dimensions(width, height)
+    changes = {"window_width": width, "window_height": height}
+    if placement != "Minimized":
+        changes["window_maximized"] = placement == "Maximized"
+    try:
+        update_desktop_settings(state, changes)
+    except OSError:
+        logging.exception("Could not save desktop window geometry")
 
 
 def saved_data_dir(state):
@@ -250,11 +314,7 @@ class DesktopAPI:
                 cleanup_attachment_folder(ready_path.parent)
 
     def _save_data_dir(self):
-        self._state.mkdir(parents=True, exist_ok=True)
-        settings = self._state / DESKTOP_SETTINGS
-        data = {**read_desktop_settings(self._state), "data_dir": str(self._server.store.data.resolve())}
-        with prepare_file_replacement(settings, json.dumps(data, ensure_ascii=False).encode("utf-8")) as part:
-            os.replace(part, settings)
+        update_desktop_settings(self._state, {"data_dir": str(self._server.store.data.resolve())})
 
     def close_window(self):
         self._require_catalog_page()
@@ -309,7 +369,7 @@ class DesktopAPI:
         return {"ok": True, "revealed": str(copy), "tool": tool_key}
 
 
-def guard_close(window, api):
+def guard_close(window, api, save_geometry=None):
     approved = checking = False
 
     def check():
@@ -326,8 +386,11 @@ def guard_close(window, api):
             checking = False
 
     def on_closing():
-        nonlocal checking
+        nonlocal checking, save_geometry
         if api._bypass_close or approved or not window.events.loaded.is_set():
+            if save_geometry is not None:
+                save_geometry()
+                save_geometry = None
             return True
         if not checking:
             checking = True
@@ -354,11 +417,16 @@ def run_desktop(data_dir, profile, port=PORT, save_data_dir=False, ready_file=""
         try:
             folder = Path(tempfile.mkdtemp(prefix="catalog-attachments-"))
             print(f"WebView2: {address}\nData: {server.store.data}", flush=True)
-            api = DesktopAPI(server, profile.parent, folder, webview)
+            state = profile.parent
+            api = DesktopAPI(server, state, folder, webview)
+            settings = read_desktop_settings(state)
+            width, height = window_dimensions(settings.get("window_width"), settings.get("window_height"))
+            placement = {"maximized": True} if settings.get("window_maximized") is True else {}
             window = webview.create_window(TITLE, launch_url(server.server_port, server.session_token, desktop=1),
-                                          js_api=api, width=1280, height=850, min_size=(780, 560))
+                                          js_api=api, width=width, height=height, min_size=MIN_WINDOW_SIZE,
+                                          background_color=preferred_window_background(), **placement)
             api._window = window
-            guard_close(window, api)
+            guard_close(window, api, lambda: save_window_geometry(state, window))
             if save_data_dir or ready_file:
                 loaded = False
                 load_lock = threading.Lock()

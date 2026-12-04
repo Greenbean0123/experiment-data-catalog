@@ -3974,7 +3974,67 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       await flush();
       assert.equal(w.document.activeElement, newBtn, "Closing dialog restores focus to trigger button");
 
-      // 7) Zero inline style attributes across entire DOM
+      // 7) UX refinement pass checks: unique icons, 4-state badges, collapsible conditions, preview-first order, PNG button, shortcuts dialog, selection bar
+      const navIcons = new Map();
+      for (const id of ["active-view", "experiment-view", "review-view", "history-view", "archived-view", "records-import-view", "folder-import", "trash-view", "backup-view", "manage-template", "project-settings-view", "manage-categories", "conventions-view", "demo-view"]) {
+        const href = $(id)?.querySelector("use")?.getAttribute("href");
+        assert.ok(href, `Missing sidebar icon on #${id}`);
+        assert.equal(navIcons.has(href), false, `Duplicate sidebar icon ${href} shared by #${navIcons.get(href)} and #${id}`);
+        navIcons.set(href, id);
+      }
+      assert.equal(w.document.querySelector(".dashboard-local"), null, "Redundant dashboard-local card removed");
+      assert.ok($("sidebar-config-group") && !$("sidebar-config-group").open, "Project config group starts collapsed");
+
+      // Preview precedes detailed results in workspace DOM and actions live in preview-header-row
+      const previewPos = $("workspace-preview").compareDocumentPosition(w.document.querySelector(".workspace-results"));
+      assert.ok(previewPos & w.Node.DOCUMENT_POSITION_FOLLOWING, "Preview renders before detailed results");
+      assert.ok(area.querySelector(".preview-header-row [data-plot-export-svg]"), "SVG export button inside preview-header-row");
+      assert.ok(area.querySelector(".preview-header-row [data-plot-export-png]"), "PNG export button inside preview-header-row");
+
+      // Workspace conditions collapse toggle persists to localStorage
+      const condCard = $("workspace-conditions-card");
+      const condToggle = $("toggle-workspace-conditions");
+      assert.equal(condToggle.getAttribute("aria-expanded"), "true");
+      condToggle.click();
+      assert.equal(condCard.classList.contains("conditions-collapsed"), true);
+      assert.equal(condToggle.getAttribute("aria-expanded"), "false");
+      assert.equal(w.localStorage.getItem("catalog-workspace-cond-collapsed"), "1");
+      condToggle.click();
+      assert.equal(condCard.classList.contains("conditions-collapsed"), false);
+      assert.equal(w.localStorage.getItem("catalog-workspace-cond-collapsed"), "0");
+
+      // Keyboard shortcuts dialog opens via '?' outside inputs, ignores '?' inside inputs, and toggles closed
+      $("global-search").focus();
+      $("global-search").dispatchEvent(new w.KeyboardEvent("keydown", {key: "?", bubbles: true, cancelable: true}));
+      assert.equal($("shortcuts-dialog").open, false, "'?' ignored while typing in search input");
+      w.document.body.focus();
+      w.document.dispatchEvent(new w.KeyboardEvent("keydown", {key: "?", bubbles: true, cancelable: true}));
+      assert.equal($("shortcuts-dialog").open, true, "'?' opens shortcuts dialog");
+      w.document.dispatchEvent(new w.KeyboardEvent("keydown", {key: "?", bubbles: true, cancelable: true}));
+      assert.equal($("shortcuts-dialog").open, false, "'?' toggles shortcuts dialog closed");
+      $("shortcuts-button").click();
+      assert.equal($("shortcuts-dialog").open, true);
+      $("shortcuts-done").click();
+      assert.equal($("shortcuts-dialog").open, false);
+
+      // Unified 4-state status class mapping & floating selection bar
+      const statusChecks = w.document.querySelectorAll("#experiment-list .index-status-dot, #experiment-list .status");
+      assert.ok(statusChecks.length > 0, "Workspace index renders semantic status badges or dots");
+      $("active-view").click();
+      $("dashboard-records-tab").click();
+      await flush();
+      const firstGroupToggle = $("records").querySelector(".group-toggle");
+      if (firstGroupToggle) { firstGroupToggle.click(); await flush(); }
+      const listBar = w.document.querySelector(".list-bar");
+      assert.equal(listBar.classList.contains("has-selection"), false);
+      $("select-visible").click();
+      await flush();
+      assert.equal(listBar.classList.contains("has-selection"), true, "Selecting samples highlights sticky selection bar");
+      $("clear-selection").click();
+      await flush();
+      assert.equal(listBar.classList.contains("has-selection"), false);
+
+      // Zero inline style attributes across entire DOM
       assert.equal(w.document.querySelector("[style]"), null, "No inline style attributes anywhere in DOM");
     } finally { env.dom.window.close(); }
   }

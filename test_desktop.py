@@ -19,6 +19,7 @@ from ctypes import wintypes
 from http.client import HTTPConnection, HTTPException
 from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -98,6 +99,63 @@ class DesktopTests(unittest.TestCase):
             prefs.write_text(content, encoding="utf-8")
             self.assertEqual(desktop.saved_data_dir(self.state), self.state / "data")
 
+    def test_preferred_window_background_reads_theme_and_falls_back(self):
+        import winreg
+
+        with patch.object(winreg, "OpenKey", return_value=MagicMock()) as open_key, \
+                patch.object(winreg, "QueryValueEx", side_effect=[(0, winreg.REG_DWORD), (1, winreg.REG_DWORD), OSError()]):
+            self.assertEqual(desktop.preferred_window_background(), "#1c1e22")
+            self.assertEqual(desktop.preferred_window_background(), "#ffffff")
+            self.assertEqual(desktop.preferred_window_background(), "#ffffff")
+        open_key.assert_called_with(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        with patch.dict(sys.modules, {"winreg": None}):
+            self.assertEqual(desktop.preferred_window_background(), "#ffffff")
+
+    def test_window_restores_and_saves_normal_dimensions_from_maximized_close(self):
+        self.state.mkdir(parents=True)
+        prefs = self.state / desktop.DESKTOP_SETTINGS
+        initial = {"data_dir": str(self.root / "First catalog"), "note": "keep", "window_width": 4999,
+                   "window_height": 400, "window_maximized": True}
+        prefs.write_text(json.dumps(initial), encoding="utf-8")
+        other = str(self.root / "Second catalog")
+        closing = self.webview.create_window.return_value.events.closing
+
+        def close_window(**_settings):
+            options = self.webview.create_window.call_args.kwargs
+            self.assertEqual((options["width"], options["height"], options["min_size"]), (3840, 560, (780, 560)))
+            self.assertIs(options["maximized"], True)
+            self.assertEqual(options["background_color"], "#1c1e22")
+            api = options["js_api"]
+            window = self.show_catalog_page(api)
+            window.events.loaded.is_set.return_value = True
+            close, = closing.__iadd__.call_args.args
+            window.destroy.side_effect = lambda: self.assertTrue(close())
+            window.native = SimpleNamespace(WindowState="Maximized", RestoreBounds=SimpleNamespace(Width=1725, Height=1000),
+                                            Size=SimpleNamespace(Width=3000, Height=1500), _scale=1.25)
+            desktop.update_desktop_settings(self.state, {"data_dir": other})
+            api.close_window()
+
+        self.webview.start.side_effect = close_window
+        with redirect_stdout(io.StringIO()), patch.object(desktop, "preferred_window_background", return_value="#1c1e22"):
+            desktop.run_desktop(self.root / "catalog", self.state / "webview")
+        self.assertEqual(json.loads(prefs.read_text(encoding="utf-8")),
+                         {**initial, "data_dir": other, "window_width": 1380, "window_height": 800})
+
+    def test_window_dimensions_ignore_invalid_settings_and_do_not_restore_minimized(self):
+        self.assertEqual(desktop.window_dimensions(True, "800"), (1280, 850))
+        self.assertEqual(desktop.window_dimensions(1, 5000), (780, 2160))
+        window = SimpleNamespace(native=SimpleNamespace(WindowState="Normal", _scale=1,
+                                                        Size=SimpleNamespace(Width=1140, Height=750)))
+        desktop.update_desktop_settings(self.state, {"window_maximized": True, "data_dir": "catalog"})
+        desktop.save_window_geometry(self.state, window)
+        self.assertEqual(desktop.read_desktop_settings(self.state),
+                         {"data_dir": "catalog", "window_width": 1140, "window_height": 750, "window_maximized": False})
+        window.native.WindowState = "Minimized"
+        window.native.RestoreBounds = SimpleNamespace(Width=1200, Height=800)
+        desktop.save_window_geometry(self.state, window)
+        self.assertEqual(desktop.read_desktop_settings(self.state),
+                         {"data_dir": "catalog", "window_width": 1200, "window_height": 800, "window_maximized": False})
+
     def test_window_uses_live_session_and_releases_lock_on_close(self):
         data_dir = self.root / "catalog"
         session_path = data_dir / SESSION_FILE
@@ -108,7 +166,10 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual((url.scheme, url.netloc, url.path), ("http", f"127.0.0.1:{session['port']}", "/"))
             self.assertEqual(parse_qs(url.query), {"token": [session["token"]], "desktop": ["1"]})
             self.assertEqual(get(session["port"], f"/?{url.query}")[0], 303)
-            api = self.webview.create_window.call_args.kwargs["js_api"]
+            options = self.webview.create_window.call_args.kwargs
+            self.assertEqual((options["width"], options["height"]), (1280, 850))
+            self.assertNotIn("maximized", options)
+            api = options["js_api"]
             window = self.show_catalog_page(api)
             with patch.object(desktop, "find_lab_plot_toolbox", return_value=None):
                 self.assertEqual(api.get_desktop_info(), {"desktop": True, "data_dir": str(data_dir), "has_lab_plot_toolbox": False})

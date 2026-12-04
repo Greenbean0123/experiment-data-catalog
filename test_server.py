@@ -1,6 +1,7 @@
 """Run with: py -3.9 -m unittest -v test_server.py (temporary data only)."""
 import csv
 import errno
+import gzip
 import hashlib
 import io
 import json
@@ -860,7 +861,10 @@ store.add_file("", "unfinished.csv", "XRD", io.BytesIO(b"1,2"), 3,
         output = self.store.data / "share.zip"
         revisions = {row["id"]: row["revision"] for row in self.store.list()}
         current = [revisions[child], revisions[second]]
-        self.store.share_experiments([child, second], current, output, "en")
+        with patch.object(self.store, "list", wraps=self.store.list) as hydrate:
+            self.store.share_experiments([child, second], current, output, "en")
+        self.assertEqual(hydrate.call_count, 1)
+        self.assertEqual(hydrate.call_args.kwargs["ids"], [child, second])
         with zipfile.ZipFile(output) as zip_file:
             manifest = json.loads(zip_file.read("manifest.json"))
             self.assertEqual({row["id"] for row in manifest["samples"]}, {child, second})
@@ -890,6 +894,39 @@ store.add_file("", "unfinished.csv", "XRD", io.BytesIO(b"1,2"), 3,
         with self.assertRaises(Problem) as corrupt:
             self.store.share_experiments([child, second], current, output, "en")
         self.assertIn("scan.csv", str(corrupt.exception))
+
+    def test_share_targeted_parent_chain_and_incomplete_group(self):
+        root = self.store.save({"sample_id": "OX-I-1_a"})
+        parent = self.store.save({"sample_id": "OX-I-2_a", "lab_data": {"parent_id": root}})
+        child = self.store.save({"sample_id": "OX-I-3_a", "lab_data": {"parent_id": parent}})
+        dataset = self.store.save({"sample_id": "资料集-OX-1", "experiment_no": "OX-I-3",
+                                   "series": "导入报告 / Import report"})
+        output = self.store.data / "share.zip"
+
+        def external_parents():
+            self.store.share_experiments([child], [1], output, "en")
+            with zipfile.ZipFile(output) as archive:
+                return json.loads(archive.read("manifest.json"))["external_parents"]
+
+        with self.store.connect() as db:
+            db.execute("UPDATE experiments SET experiment_no='' WHERE id=?", (root,))
+        expected = [{"id": parent, "sample_id": "OX-I-2_a", "experiment_no": "OX-I-2", "project_id": "default", "parent_id": root},
+                    {"id": root, "sample_id": "OX-I-1_a", "experiment_no": "OX-I-1", "project_id": "default", "parent_id": None}]
+        self.assertEqual(external_parents(), expected)
+        for target in (parent, "0" * 32, dataset):
+            with self.subTest(target=target):
+                with self.store.connect() as db:
+                    db.execute("UPDATE experiments SET lab_data=? WHERE id=?", (json.dumps({"parent_id": target}), root))
+                self.assertEqual(external_parents(), [expected[0], {**expected[1], "parent_id": target}])
+
+        sibling = self.store.save({"sample_id": "OX-I-3_b"})
+        with self.store.connect() as db:
+            db.execute("UPDATE experiments SET experiment_no='' WHERE id=?", (sibling,))
+        for ids, versions in (([child], [1]), ([child, sibling], [1, 2]), ([dataset], [1]), (["0" * 32], [1])):
+            with self.subTest(ids=ids, versions=versions), self.assertRaises(Problem) as error:
+                self.store.share_experiments(ids, versions, output, "en")
+            self.assertEqual((error.exception.status, str(error.exception)),
+                             (409, "The selected samples changed. Return to the experiment list and refresh."))
 
     def test_history_single_and_batch_undo_conflict_and_partial_undo(self):
         ids = [self.store.save({"sample_id": name, "temperature": 0, "solvents": ["ODE"], "notes": "original"}) for name in ("UNDO-A", "UNDO-B")]
@@ -1831,6 +1868,62 @@ store.add_file("", "unfinished.csv", "XRD", io.BytesIO(b"1,2"), 3,
         with patch.object(server, "MAX_PREVIEW_ROWS", 2):
             distant = source + b"Remark\n" * 52 + b"5 6\n"
             self.assertFalse(server.text_file_preview(distant, False, None, None)["multi_segment"])
+
+    def test_semicolon_preview_preserves_quoted_columns_and_bom(self):
+        source = (b'\xef\xbb\xbfAngle;Trace;Notes,part,kind,unit\n1;2;a,b,c,d\n3;4;e,f,g,h\n'
+                  b'5;6;"multi,one,two,three\nlast,one,two,three"\n')
+        self.assertEqual(server.csv_delimiter(server.decode_table_text(source), preview=True), ",")
+        result = server.text_file_preview(source, True, None, None)
+        self.assertEqual((result["labels"], result["points"]), (["Angle", "Trace"], [[1, 2], [3, 4], [5, 6]]))
+        self.assertEqual(result["rows"][3][2], "multi,one,two,three\nlast,one,two,three")
+        for delimiter_table in (True, False):
+            embedded_bom = b'"\xef\xbb\xbfAngle";Trace\n1;2\n3;4\n'
+            result = server.text_file_preview(embedded_bom, delimiter_table, None, None)
+            self.assertEqual(result["rows"][0], ["Angle", "Trace"])
+            self.assertEqual(result["labels"], ["Angle", "Trace"])
+
+    def test_preview_separates_numeric_segments_from_semicolon_footers(self):
+        source = b"Angle;Trace\n1;2\n3;4\nEND\nAmplifier;110;220\nClock;10;20\n\n# saved\n"
+        for delimiter_table in (True, False):
+            for tail in (b"", b"5;6\n7;8\n"):
+                with self.subTest(delimiter_table=delimiter_table, tail=tail):
+                    result = server.text_file_preview(source + tail, delimiter_table, None, None)
+                    self.assertEqual(result["points"], [[1, 2], [3, 4]])
+                    self.assertEqual(result["multi_segment"], bool(tail))
+                    self.assertFalse(result["truncated"])
+
+    def test_text_preview_cache_keeps_recent_entries_and_distinguishes_axes(self):
+        record = self.store.save({"sample_id": "OX-1"})
+        source = b"angle,observed,fit\n1,2,3\n4,5,6\n"
+        first, second = [self.store.add_file(record, name, "XRD", io.BytesIO(source), len(source))
+                         for name in ("first.csv", "second.csv")]
+        with patch.object(server, "MAX_PREVIEW_CACHE_ENTRIES", 2), \
+                patch.object(server, "text_file_preview", wraps=server.text_file_preview) as parse:
+            self.assertEqual(self.store.preview(first)["points"], [[1, 2], [4, 5]])
+            self.assertEqual(self.store.preview(first, 0, 2)["points"], [[1, 3], [4, 6]])
+            self.store.preview(first)
+            self.store.preview(second)
+            self.store.preview(first)
+            self.assertEqual(parse.call_count, 3)
+            self.store.preview(first, 0, 2)
+            self.assertEqual(parse.call_count, 4)
+
+    def test_text_preview_cache_caps_total_and_single_payload_bytes(self):
+        record = self.store.save({"sample_id": "OX-1"})
+        source = b"angle,observed\n1,2\n3,4\n"
+        first, second, third = [self.store.add_file(record, name, "XRD", io.BytesIO(source), len(source))
+                                for name in ("first.csv", "second.csv", "third.csv")]
+        payload_size = len(json.dumps(server.text_file_preview(source, True, None, None), ensure_ascii=False).encode("utf-8"))
+        with patch.object(server, "MAX_PREVIEW_CACHE_BYTES", payload_size), \
+                patch.object(server, "text_file_preview", wraps=server.text_file_preview) as parse:
+            for key in (first, second, second, first):
+                self.store.preview(key)
+            self.assertEqual(parse.call_count, 3)
+            with patch.object(server, "MAX_CACHED_PREVIEW", payload_size - 1):
+                self.store.preview(third)
+                self.store.preview(third)
+                self.store.preview(first)
+                self.assertEqual(parse.call_count, 5)
 
     def test_preview_matches_background_to_observed_axis_at_any_column(self):
         def background(content, x=None, y=None):
@@ -3175,6 +3268,113 @@ class Milestone3Tests(unittest.TestCase):
         self.assertEqual(self.request(route + "?compact=0", headers={"If-None-Match": full_etag})[0], 304)
         self.assertEqual(self.store.list(ids=[record])[0]["template"], previous)
 
+    def test_text_preview_etag_tracks_axes_content_extension_and_instance(self):
+        record = self.store.save({"sample_id": "OX-1"})
+        source = b"angle,observed,fit\n1,2,3\n4,5,6\n"
+        file_id = self.store.add_file(record, "trace.CSV", "XRD", io.BytesIO(source), len(source))
+        route = f"/api/files/{file_id}/preview"
+        status, first, headers = self.request(route)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        tag = headers["ETag"]
+        self.assertRegex(tag, r'^"[0-9a-f]{64}"$')
+        with patch.object(server, "text_file_preview", side_effect=AssertionError("Parsed a cached preview")):
+            for match in (tag, f'"other", W/{tag}', "*"):
+                status, data, cached = self.request(route, headers={"If-None-Match": match})
+                self.assertEqual((status, data, cached["ETag"], cached["Cache-Control"]), (304, b"", tag, "no-store"))
+                self.assertIn("style-src 'self'", cached["Content-Security-Policy"])
+                self.assertNotIn("Content-Length", cached)
+            self.assertEqual(self.request(route)[:2], (200, first))
+        self.assertEqual(self.request(route, headers={"If-None-Match": tag}, authenticate=False)[0], 401)
+        self.assertEqual(self.request(route + "?x=8", headers={"If-None-Match": "*"})[0], 400)
+        status, axes, changed = self.request(route + "?x=0&y=2", headers={"If-None-Match": tag})
+        self.assertEqual((status, json.loads(axes)["points"]), (200, [[1, 3], [4, 6]]))
+        self.assertNotEqual(changed["ETag"], tag)
+        with patch.object(self.server, "instance", "0" * 32):
+            self.assertNotEqual(self.request(route)[2]["ETag"], tag)
+
+        renamed = self.store.change_file(file_id, "update", {"name": "trace.csv", "record_revision": 2})
+        self.assertEqual(self.request(route)[2]["ETag"], tag)
+        renamed = self.store.change_file(file_id, "update", {"name": "trace.txt",
+                                         "record_revision": renamed["records"][0]["revision"]})
+        status, _, changed = self.request(route, headers={"If-None-Match": tag})
+        self.assertEqual(status, 200)
+        suffix_tag = changed["ETag"]
+        self.assertNotEqual(suffix_tag, tag)
+
+        updated = source.replace(b"1,2,3", b"7,8,9")
+        path, _ = self.store.file(file_id)
+        path.write_bytes(updated)
+        with self.store.connect() as db:
+            db.execute("UPDATE files SET sha256=? WHERE id=?", (hashlib.sha256(updated).hexdigest(), file_id))
+        status, body, changed = self.request(route, headers={"If-None-Match": suffix_tag})
+        self.assertEqual((status, json.loads(body)["points"]), (200, [[7, 8], [4, 5]]))
+        self.assertNotEqual(changed["ETag"], suffix_tag)
+        tag = changed["ETag"]
+        path.unlink()
+        self.assertEqual(self.request(route, headers={"If-None-Match": tag})[0], 404)
+        path.write_bytes(updated)
+        self.store.change_file(file_id, "delete", {"record_revision": renamed["records"][0]["revision"]})
+        self.store.purge_trash({"file_ids": [file_id], "confirm": "purge"})
+        self.assertEqual(self.request(route, headers={"If-None-Match": tag})[0], 404)
+
+    def test_json_gzip_negotiation_lengths_and_conditional_requests(self):
+        record = self.store.save({"sample_id": "OX-1", "notes": "氧化物合成 " * 1000})
+        source = b"angle,observed\n" + b"1,2\n" * 500
+        file_id = self.store.add_file(record, "trace.csv", "XRD", io.BytesIO(source), len(source))
+        gzip_headers = {"Accept-Encoding": "br, GZip; Q=0.6"}
+        for route in ("/api/experiments", f"/api/files/{file_id}/preview"):
+            with self.subTest(route=route):
+                status, plain, identity = self.request(route)
+                self.assertEqual(status, 200)
+                self.assertGreaterEqual(len(plain), 4096)
+                self.assertEqual(int(identity["Content-Length"]), len(plain))
+                self.assertNotIn("Content-Encoding", identity)
+                self.assertEqual(identity.get_all("Vary"), ["Accept-Encoding"])
+                for rejected in ("gzip;q=0", "br, gzip;q=0.000, *;q=1", "gzip;q=invalid"):
+                    status, body, headers = self.request(route, headers={"Accept-Encoding": rejected})
+                    self.assertEqual((status, body, headers["ETag"]), (200, plain, identity["ETag"]))
+                    self.assertNotIn("Content-Encoding", headers)
+                status, body, encoded = self.request(route, headers=gzip_headers)
+                self.assertEqual((status, gzip.decompress(body)), (200, plain))
+                self.assertLess(len(body), len(plain))
+                self.assertEqual(int(encoded["Content-Length"]), len(body))
+                self.assertEqual(encoded["Content-Encoding"], "gzip")
+                self.assertEqual(encoded.get_all("Vary"), ["Accept-Encoding"])
+                self.assertEqual(encoded["ETag"], "W/" + identity["ETag"])
+                self.assertEqual(self.request(route, method="HEAD", origin="https://example.org")[0], 403)
+                for negotiation, expected in ((gzip_headers, encoded), ({}, identity)):
+                    status, data, head = self.request(route, method="HEAD", headers=negotiation)
+                    self.assertEqual((status, data, head["Content-Length"], head["Content-Encoding"]),
+                                     (200, b"", expected["Content-Length"], expected["Content-Encoding"]))
+                    for match in (encoded["ETag"], identity["ETag"]):
+                        status, data, cached = self.request(route, headers={**negotiation, "If-None-Match": match})
+                        self.assertEqual((status, data, cached["ETag"]), (304, b"", expected["ETag"]))
+                        self.assertEqual(cached["Vary"], "Accept-Encoding")
+                        self.assertNotIn("Content-Length", cached)
+
+    def test_json_gzip_skips_small_or_unhelpful_compression_and_merges_vary(self):
+        gzip_headers = {"Accept-Encoding": "gzip"}
+        with patch.object(server.gzip, "compress", side_effect=AssertionError("Compressed a small response")):
+            status, data, headers = self.request("/api/health", headers=gzip_headers)
+            self.assertEqual((status, int(headers["Content-Length"])), (200, len(data)))
+            self.assertNotIn("Content-Encoding", headers)
+
+        self.store.save({"sample_id": "OX-1", "notes": "Long note " * 500})
+        original = server.Handler.json_etag_headers
+
+        def additional_vary(handler, etag):
+            return original(handler, etag) + (("vary", "Origin, accept-encoding"),)
+
+        with patch.object(server.Handler, "json_etag_headers", additional_vary), \
+                patch.object(server.gzip, "compress", side_effect=lambda data, **kwargs: data) as compress:
+            status, data, headers = self.request("/api/experiments", headers=gzip_headers)
+            self.assertEqual((status, int(headers["Content-Length"])), (200, len(data)))
+            self.assertNotIn("Content-Encoding", headers)
+            self.assertEqual(len(headers.get_all("Vary")), 1)
+            self.assertEqual({value.strip().lower() for value in headers["Vary"].split(",")}, {"origin", "accept-encoding"})
+            compress.assert_called_once_with(data, compresslevel=5)
+
     def test_expanded_file_preview_http_types_headers_and_input_bounds(self):
         record = self.store.save({"sample_id": "Document previews"})
 
@@ -3196,7 +3396,7 @@ class Milestone3Tests(unittest.TestCase):
         file_id = pdf.rsplit("/", 1)[1]
         self.assertEqual(self.store.preview(file_id), {"path": self.store.files / file_id,
                                                       "mime": "application/pdf", "name": "研究 paper.pdf"})
-        with patch.object(self.store, "file", wraps=self.store.file) as lookup:
+        with patch.object(self.store, "file_details", wraps=self.store.file_details) as lookup:
             status, body, headers = self.request(pdf + "/preview")
         lookup.assert_called_once_with(file_id)
         self.assertEqual((status, body, headers["Content-Type"]), (200, b"%PDF-1.7\nexample", "application/pdf"))

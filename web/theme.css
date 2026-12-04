@@ -4,41 +4,52 @@
  */
 :root {
   --radius: 0.875rem;
-  --background: #ffffff;
+  --background: #f5f6f8;
+  --surface: #ffffff;
   --foreground: #14171d;
   --card: #ffffff;
   --popover: #ffffff;
   --primary: #2568c5;
-  --secondary: #f2f4f7;
-  --muted: #f6f7f9;
-  --muted-foreground: #5e6673;
+  --primary-hover: #1d58a5;
+  --link: #1f5fb8;
+  --secondary: #eef1f5;
+  --muted: #f2f4f7;
+  --muted-foreground: #5a6370;
   --accent: #ebf3fe;
   --destructive: #d93829;
   --success: #16835a;
   --success-surface: #ebfaf3;
   --warning: #c87b0a;
   --warning-foreground: #1c1917;
-  --border: #e6e8ed;
-  --input: #dfe3ea;
+  --border: #e3e6ec;
+  --input: #d8dde6;
   --ring: #3b82f6;
   --sidebar-foreground: #1b2028;
   --sidebar-accent: #ebf3fe;
   --sidebar-accent-foreground: #1d57ad;
-  --sidebar-border: #e7eaf0;
-  --table-header: #fafbfc;
+  --sidebar-border: #e4e7ee;
+  --table-header: #f7f8fa;
+  --card-shadow: 0 1px 2px rgba(20, 23, 29, 0.04);
+  --status-pending: #d98a16;
+  --status-recorded: #2b74d6;
+  --status-waiting: #6358cc;
+  --status-done: #168a5e;
 }
 
 .dark {
   color-scheme: dark;
-  --background: #1c1e22;
+  --background: #16181c;
+  --surface: #1d2025;
   --foreground: #f2f4f8;
-  --card: #24272d;
-  --popover: #282c33;
+  --card: #22262d;
+  --popover: #262b33;
   --primary: #3b82e6;
-  --secondary: #2e333b;
-  --muted: #2a2e36;
+  --primary-hover: #5294f0;
+  --link: #74b0fa;
+  --secondary: #2d323b;
+  --muted: #292e37;
   --muted-foreground: #aeb6c2;
-  --accent: rgba(59, 130, 230, 0.2);
+  --accent: rgba(59, 130, 230, 0.22);
   --destructive: #f06558;
   --success: #34b885;
   --success-surface: rgba(52, 184, 133, 0.16);
@@ -46,10 +57,15 @@
   --warning-foreground: #18181b;
   --border: rgba(255, 255, 255, 0.1);
   --input: rgba(255, 255, 255, 0.16);
-  --ring: #4d8fec;
+  --ring: #5a9bf5;
   --sidebar-foreground: #eaedf3;
-  --sidebar-accent: rgba(59, 130, 230, 0.2);
-  --sidebar-accent-foreground: #cfe2fc;
-  --sidebar-border: rgba(255, 255, 255, 0.11);
-  --table-header: #22252b;
+  --sidebar-accent: rgba(59, 130, 230, 0.22);
+  --sidebar-accent-foreground: #d2e4fd;
+  --sidebar-border: rgba(255, 255, 255, 0.1);
+  --table-header: #2a2f38;
+  --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  --status-pending: #f0ad43;
+  --status-recorded: #63a4ff;
+  --status-waiting: #9d94f2;
+  --status-done: #34c28b;
 }
