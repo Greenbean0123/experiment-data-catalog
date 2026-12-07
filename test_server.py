@@ -2615,7 +2615,7 @@ class HTTPTests(unittest.TestCase):
         message = "local-catalog.json 无法解析，请先修复文件或删除后再编辑。"
         with self.subTest(method="GET"):
             self.assertEqual(self.request_json("/api/local-catalog"), {
-                "catalog": {"notebook_prefixes": [], "precursor_aliases": [], "translations": {
+                "catalog": {"notebook_prefixes": [], "precursor_aliases": [], "solvent_aliases": [], "translations": {
                     "en": {}, "categories": {}, "datasetTitles": {}, "noteLines": {}, "noteRules": []}},
                 "revision": revision, "active_prefixes": [], "error": message, "error_kind": "unparsable"})
         with self.subTest(method="PUT"):
@@ -5147,6 +5147,7 @@ class DataSafetyTests(unittest.TestCase):
         self.assertEqual(store.notebook_prefixes(), ["QZ"], "Only plain letter prefixes are accepted")
         self.assertEqual(store.local_translations(), local["translations"])
         self.assertEqual(store.conventions(), {"precursor_aliases": [{"label": "Compound A", "aliases": ["CA"]}],
+                                               "solvent_aliases": [],
                                                "phase_presets": {"default": ["Phase-A"]},
                                                "notebook_prefixes": ["QZ"]},
                          "Invalid convention entries are dropped")
@@ -5185,7 +5186,7 @@ class DataSafetyTests(unittest.TestCase):
                     client.close()
 
             defaults = request("local-catalog")
-            self.assertEqual(defaults, {"revision": "", "active_prefixes": [], "catalog": {"notebook_prefixes": [], "precursor_aliases": [],
+            self.assertEqual(defaults, {"revision": "", "active_prefixes": [], "catalog": {"notebook_prefixes": [], "precursor_aliases": [], "solvent_aliases": [],
                              "translations": {"en": {}, "categories": {}, "datasetTitles": {}, "noteLines": {}, "noteRules": []}}})
             self.assertFalse(path.exists())
             request("local-catalog", expected=401, Cookie="")
@@ -5212,6 +5213,38 @@ class DataSafetyTests(unittest.TestCase):
             self.assertEqual(request("local-catalog", payload, expected=409),
                              {"error": "本地约定已在其他窗口修改，请刷新后再保存。"})
 
+            # Solvent aliases: save, validate conflicts/control chars, and verify backup round-trip
+            solvent_entries = [
+                {"label": " ODE ", "aliases": [" octadecene ", "1-octadecene"]},
+                {"label": "OA", "aliases": ["oleic acid", "oleicacide"]},
+            ]
+            saved_solvents = request("local-catalog", {
+                "revision": created["revision"],
+                "catalog": {**catalog, "solvent_aliases": solvent_entries},
+            })
+            expected_solvents = [
+                {"label": "ODE", "aliases": ["octadecene", "1-octadecene"]},
+                {"label": "OA", "aliases": ["oleic acid", "oleicacide"]},
+            ]
+            self.assertEqual(saved_solvents["catalog"]["solvent_aliases"], expected_solvents)
+            self.assertEqual(service.store.conventions()["solvent_aliases"], expected_solvents)
+            dup_err = request("local-catalog", {
+                "revision": saved_solvents["revision"],
+                "catalog": {"solvent_aliases": [
+                    {"label": "ODE", "aliases": ["octadecene"]},
+                    {"label": "Other", "aliases": [" Octa Decene "]},
+                ]},
+            }, expected=400)
+            self.assertIn("同一别名不能属于不同溶剂 / 配体", dup_err["error"])
+            ctrl_err = request("local-catalog", {
+                "revision": saved_solvents["revision"],
+                "catalog": {"solvent_aliases": [{"label": "ODE\nBad", "aliases": []}]},
+            }, expected=400)
+            self.assertIn("控制字符", ctrl_err["error"])
+            # Restore prior revision payload without solvent_aliases (backward compatible default [])
+            created = request("local-catalog", {"revision": saved_solvents["revision"], "catalog": catalog})
+            self.assertEqual(created["catalog"]["solvent_aliases"], [])
+
             legacy = {"about": {"text": "保留"}, "phase_presets": {"default": [" Legacy ", "legacy", "Phase II"]}}
             raw = json.dumps({**created["catalog"], **legacy}, ensure_ascii=False).encode("utf-8")
             path.write_bytes(raw)
@@ -5227,6 +5260,7 @@ class DataSafetyTests(unittest.TestCase):
             self.assertEqual(experiments["translations"], translations)
             self.assertEqual(experiments["conventions"], {"notebook_prefixes": ["QZ"],
                              "precursor_aliases": [{"label": "Compound A", "aliases": ["CA"]}],
+                             "solvent_aliases": [],
                              "phase_presets": {"default": ["Legacy", "Phase II"]}})
             self.assertEqual(experiments["project_settings"]["default"], request("projects/default/settings"))
             request("projects/default/settings", {"revision": 0, "settings": {}})

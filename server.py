@@ -102,7 +102,7 @@ JS_WHITESPACE = ("\t\n\v\f\r \u00a0\u1680" + "".join(chr(code) for code in range
                  + "\u2028\u2029\u202f\u205f\u3000\ufeff")
 ALIAS_WHITESPACE = str.maketrans("", "", JS_WHITESPACE)
 CATALOG_TRANSLATION_MAPS = ("en", "categories", "datasetTitles", "noteLines")
-CATALOG_EDITOR_KEYS = {"notebook_prefixes", "precursor_aliases", "translations"}
+CATALOG_EDITOR_KEYS = {"notebook_prefixes", "precursor_aliases", "solvent_aliases", "translations"}
 MAX_CATALOG_JSON = 512 * 1024 * 1024  # The translation maps can contain 32 million characters, even before JSON escaping.
 DB_HISTORY_KEEP = 30
 STALE_BACKUP_DAYS = 7
@@ -1207,24 +1207,42 @@ def validate_local_catalog(payload):
     if not isinstance(prefixes, list) or len(prefixes) > 50 or len(catalog_prefixes(prefixes)) != len(prefixes):
         raise invalid("编号前缀最多 50 项，每项需为 1–20 个英文字母。")
 
-    aliases = payload.get("precursor_aliases", [])
-    if not isinstance(aliases, list) or len(aliases) > 200:
-        raise invalid("前驱体别名最多 200 组。")
-    entries, claimed = [], set()
-    for entry in aliases:
-        if not isinstance(entry, dict) or set(entry) != {"label", "aliases"}:
-            raise invalid("每组前驱体别名需包含显示名称与别名列表。")
-        label, names = entry["label"], entry["aliases"]
-        if not valid_text(label, 250) or not label.strip(JS_WHITESPACE):
-            raise invalid("前驱体名称需为 1–250 个字符。")
-        if (not isinstance(names, list) or len(names) > 50
-                or any(not valid_text(name, 250) or not name.strip(JS_WHITESPACE) for name in names)):
-            raise invalid("每组最多 50 个别名，每个别名需为 1–250 个字符。")
-        keys = {name.lower().translate(ALIAS_WHITESPACE) for name in [label, *names]}
-        if claimed & keys:
-            raise invalid("同一别名不能属于不同前驱体。")
-        claimed.update(keys)
-        entries.append({"label": label.strip(JS_WHITESPACE), "aliases": [name.strip(JS_WHITESPACE) for name in names]})
+    def parse_alias_groups(raw_groups, *, max_groups_err, shape_err, label_err, alias_err, duplicate_err):
+        if not isinstance(raw_groups, list) or len(raw_groups) > 200:
+            raise invalid(max_groups_err)
+        groups, claimed = [], set()
+        for entry in raw_groups:
+            if not isinstance(entry, dict) or set(entry) != {"label", "aliases"}:
+                raise invalid(shape_err)
+            label, names = entry["label"], entry["aliases"]
+            if not valid_text(label, 250) or not label.strip(JS_WHITESPACE):
+                raise invalid(label_err)
+            if (not isinstance(names, list) or len(names) > 50
+                    or any(not valid_text(name, 250) or not name.strip(JS_WHITESPACE) for name in names)):
+                raise invalid(alias_err)
+            keys = {name.lower().translate(ALIAS_WHITESPACE) for name in [label, *names]}
+            if claimed & keys:
+                raise invalid(duplicate_err)
+            claimed.update(keys)
+            groups.append({"label": label.strip(JS_WHITESPACE), "aliases": [name.strip(JS_WHITESPACE) for name in names]})
+        return groups
+
+    precursor_entries = parse_alias_groups(
+        payload.get("precursor_aliases", []),
+        max_groups_err="前驱体别名最多 200 组。",
+        shape_err="每组前驱体别名需包含显示名称与别名列表。",
+        label_err="前驱体名称需为 1–250 个字符。",
+        alias_err="每组最多 50 个别名，每个别名需为 1–250 个字符。",
+        duplicate_err="同一别名不能属于不同前驱体。",
+    )
+    solvent_entries = parse_alias_groups(
+        payload.get("solvent_aliases", []),
+        max_groups_err="溶剂 / 配体别名最多 200 组。",
+        shape_err="每组溶剂 / 配体别名需包含显示名称与别名列表。",
+        label_err="溶剂 / 配体名称需为 1–250 个字符。",
+        alias_err="每组最多 50 个别名，每个别名需为 1–250 个字符。",
+        duplicate_err="同一别名不能属于不同溶剂 / 配体。",
+    )
 
     translations = payload.get("translations", {})
     if not isinstance(translations, dict) or set(translations) - {*CATALOG_TRANSLATION_MAPS, "noteRules"}:
@@ -1249,7 +1267,7 @@ def validate_local_catalog(payload):
         if not isinstance(flags, str) or not re.fullmatch(r"[imsu]{0,4}", flags) or len(set(flags)) != len(flags):
             raise invalid("备注规则标记只能使用不重复的 i、m、s、u。")
         maps["noteRules"].append({"pattern": pattern, "flags": flags, "replacement": replacement})
-    return {"notebook_prefixes": prefixes, "precursor_aliases": entries, "translations": maps}
+    return {"notebook_prefixes": prefixes, "precursor_aliases": precursor_entries, "solvent_aliases": solvent_entries, "translations": maps}
 
 
 def decode_local_catalog(data):
@@ -1648,17 +1666,37 @@ class Store:
         value = (self.local_catalog() if local is None else local).get("translations")
         return value if isinstance(value, dict) else {}
 
+    @staticmethod
+    def _clean_convention_aliases(raw_list):
+        cleaned = []
+        for entry in raw_list if isinstance(raw_list, list) else []:
+            if isinstance(entry, dict) and isinstance(entry.get("label"), str) and entry["label"].strip(JS_WHITESPACE):
+                names = entry.get("aliases") if isinstance(entry.get("aliases"), list) else []
+                cleaned.append({
+                    "label": entry["label"].strip(JS_WHITESPACE)[:250],
+                    "aliases": [name.strip(JS_WHITESPACE)[:250] for name in names
+                                if isinstance(name, str) and name.strip(JS_WHITESPACE)][:50],
+                })
+        return cleaned[:200]
+
+    @staticmethod
+    def _catalog_alias_entries(raw_list):
+        entries = []
+        for entry in raw_list if isinstance(raw_list, list) else []:
+            if isinstance(entry, dict) and catalog_text(entry.get("label")):
+                names = entry.get("aliases")
+                entries.append({
+                    "label": entry["label"],
+                    "aliases": [name for name in names if catalog_text(name)] if isinstance(names, list) else [],
+                })
+        return entries
+
     def conventions(self, local=None):
         """Optional display conventions for the page; invalid legacy entries are dropped."""
         if local is None:
             local = self.local_catalog()
-        aliases = []
-        for entry in local.get("precursor_aliases", []) if isinstance(local.get("precursor_aliases"), list) else []:
-            if isinstance(entry, dict) and isinstance(entry.get("label"), str) and entry["label"].strip(JS_WHITESPACE):
-                names = entry.get("aliases") if isinstance(entry.get("aliases"), list) else []
-                aliases.append({"label": entry["label"].strip(JS_WHITESPACE)[:250],
-                                "aliases": [name.strip(JS_WHITESPACE)[:250] for name in names
-                                            if isinstance(name, str) and name.strip(JS_WHITESPACE)][:50]})
+        aliases = self._clean_convention_aliases(local.get("precursor_aliases", []))
+        solvent_aliases = self._clean_convention_aliases(local.get("solvent_aliases", []))
         presets = local.get("phase_presets") if isinstance(local.get("phase_presets"), dict) else {}
         phases = {}
         for project, tags in presets.items():
@@ -1670,7 +1708,7 @@ class Store:
                         if tag and valid_settings_text(tag, 80):
                             unique.setdefault(tag.casefold(), tag)
                 phases[project] = list(unique.values())[:20]
-        return {"precursor_aliases": aliases[:200], "phase_presets": phases, "notebook_prefixes": sorted(self.grouping_prefixes)}
+        return {"precursor_aliases": aliases, "solvent_aliases": solvent_aliases, "phase_presets": phases, "notebook_prefixes": sorted(self.grouping_prefixes)}
 
     def notebook_prefixes(self):
         with self.lock:
@@ -1684,12 +1722,8 @@ class Store:
             local = {} if error.get("error_kind") == "unparsable" else self._catalog_data
             active_prefixes = sorted(self.grouping_prefixes)
         prefixes = local.get("notebook_prefixes")
-        aliases = []
-        for entry in local.get("precursor_aliases", []) if isinstance(local.get("precursor_aliases"), list) else []:
-            if isinstance(entry, dict) and catalog_text(entry.get("label")):
-                names = entry.get("aliases")
-                aliases.append({"label": entry["label"], "aliases": [name for name in names if catalog_text(name)]
-                                if isinstance(names, list) else []})
+        aliases = self._catalog_alias_entries(local.get("precursor_aliases", []))
+        solvent_aliases = self._catalog_alias_entries(local.get("solvent_aliases", []))
         translations = self.local_translations(local)
         maps = {}
         for key in CATALOG_TRANSLATION_MAPS:
@@ -1700,7 +1734,7 @@ class Store:
                              for rule in rules if isinstance(rule, dict) and catalog_text(rule.get("pattern"))
                              and catalog_text(rule.get("replacement")) and catalog_text(rule.get("flags", ""))] if isinstance(rules, list) else []
         catalog = {"notebook_prefixes": [prefix for prefix in prefixes if catalog_text(prefix)] if isinstance(prefixes, list) else [],
-                   "precursor_aliases": aliases, "translations": maps}
+                   "precursor_aliases": aliases, "solvent_aliases": solvent_aliases, "translations": maps}
         return {"catalog": catalog, "revision": revision, "active_prefixes": active_prefixes, **error}
 
     def save_local_catalog(self, payload):

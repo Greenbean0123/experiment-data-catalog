@@ -34,6 +34,10 @@
   --status-recorded: #2b74d6;
   --status-waiting: #6358cc;
   --status-done: #168a5e;
+  --series-8: #0d9488;
+  --series-9: #b45309;
+  --series-10: #7c3aed;
+  --series-11: #be185d;
 }
 
 .dark {
@@ -68,4 +72,8 @@
   --status-recorded: #63a4ff;
   --status-waiting: #9d94f2;
   --status-done: #34c28b;
+  --series-8: #2dd4bf;
+  --series-9: #fbbf24;
+  --series-10: #c084fc;
+  --series-11: #f472b6;
 }

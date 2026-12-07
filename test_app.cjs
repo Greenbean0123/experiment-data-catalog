@@ -699,3 +699,45 @@ console.log("Passed: bilingual error translations and pywebview prefix stripping
   assert.doesNotMatch(svg, /plot-hover|plot-brush|tabindex/);
 }
 console.log("Passed: peak-preserving decimation and standalone SVG export.");
+
+{
+  // Solvent / ligand alias canonicalization, search, filtering, amount preservation & chemical separation
+  const {canonicalSolvent, configureCatalog, filterRecords, materialSummary, comparisonRows, compareConditionValues} = require("./web/app.js");
+  configureCatalog({
+    ...localCatalog,
+    solvent_aliases: [
+      {label: "ODE", aliases: ["octadecene", "1-octadecene", "1-ODE"]},
+      {label: "OA", aliases: ["oleic acid", "oleicacid", "oleicacide"]}
+    ]
+  });
+  try {
+    assert.equal(canonicalSolvent("octadecene"), "ODE");
+    assert.equal(canonicalSolvent(" 1-Octadecene "), "ODE");
+    assert.equal(canonicalSolvent("Oleic Acid"), "OA");
+    assert.equal(canonicalSolvent("oleicacide"), "OA");
+    assert.equal(canonicalSolvent("octadecane"), "octadecane", "octadecane (alkane) must stay distinct from ODE (alkene)");
+
+    const rOde = record("S1", {solvents: ["ODE"], solvent: "ODE", ligand: ""});
+    const rOct = record("S2", {solvents: ["octadecene"], solvent: "octadecene", ligand: "", material_amounts: [{name: "octadecene", amount: 10, unit: "mL"}]});
+    const rOa = record("S3", {solvents: ["oleicacide", "1-octadecene"], solvent: "oleicacide + 1-octadecene", ligand: "", material_amounts: [{name: "oleicacide", amount: 2, unit: "mmol"}]});
+    const rAlkane = record("S4", {solvents: ["octadecane"], solvent: "octadecane", ligand: ""});
+    const rDup = record("S5", {solvents: ["ODE", "octadecene"], solvent: "ODE + octadecene", ligand: "", material_amounts: [{name: "octadecene", amount: 5, unit: "mL"}]});
+    const pool = [rOde, rOct, rOa, rAlkane, rDup];
+
+    assert.deepEqual(filterRecords(pool, {solvent: "ODE"}).map(r => r.id), ["S1", "S2", "S3", "S5"]);
+    assert.deepEqual(filterRecords(pool, {solvent: "octadecene"}).map(r => r.id), ["S1", "S2", "S3", "S5"]);
+    assert.deepEqual(filterRecords(pool, {solvent: "octadecane"}).map(r => r.id), ["S4"]);
+    assert.deepEqual(filterRecords(pool, {condition: {field: "solvent", value: "OA"}}).map(r => r.id), ["S3"]);
+    assert.deepEqual(filterRecords(pool, {query: "oleic acid"}).map(r => r.id), ["S3"]);
+    assert.deepEqual(filterRecords(pool, {query: "1-octadecene"}).map(r => r.id), ["S1", "S2", "S3", "S5"]);
+
+    assert.equal(materialSummary(rOct), "ODE (10 mL)");
+    assert.equal(materialSummary(rOa), "OA (2 mmol) + ODE");
+    assert.equal(materialSummary(rDup), "ODE (5 mL)");
+    assert.equal(comparisonRows([rOct, rOa]).find(row => row.label === "溶剂 / 配体").values[0], "ODE (10 mL)");
+    assert.ok(compareConditionValues("ODE", "OA", "zh-CN", "solvent") < 0, "Solvent alias order respected");
+  } finally {
+    configureCatalog(localCatalog);
+  }
+}
+console.log("Passed: solvent alias canonicalization, filtering, search, amounts and chemical separation.");

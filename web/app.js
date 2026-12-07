@@ -6,7 +6,7 @@ const I18n = typeof module !== "undefined" ? require("./i18n.js") : CatalogI18n;
 // precursor display names with aliases (display-level only; stored values stay exactly as recorded),
 // suggested phase tags per project, and sample-ID prefixes whose notebook "1" is the same book as "I".
 const precursorKey = value => String(value ?? "").toLowerCase().replace(/\s+/g, "");
-const PRECURSOR_ALIASES = new Map(), PRECURSOR_ORDER = new Map(), PHASE_PRESETS = new Map(), notebookPrefixes = new Set();
+const PRECURSOR_ALIASES = new Map(), PRECURSOR_ORDER = new Map(), SOLVENT_ALIASES = new Map(), SOLVENT_ORDER = new Map(), SOLVENT_ALIAS_TERMS = new Map(), PHASE_PRESETS = new Map(), notebookPrefixes = new Set();
 const SEARCH_TEXT_CACHE = new WeakMap();
 let searchConfigEpoch = 0;
 const invalidateSearchCache = () => { searchConfigEpoch++; };
@@ -14,7 +14,7 @@ const textList = value => Array.isArray(value) ? value.filter(item => typeof ite
 
 function configureCatalog(conventions = {}) {
   invalidateSearchCache();
-  for (const table of [PRECURSOR_ALIASES, PRECURSOR_ORDER, PHASE_PRESETS]) table.clear();
+  for (const table of [PRECURSOR_ALIASES, PRECURSOR_ORDER, SOLVENT_ALIASES, SOLVENT_ORDER, SOLVENT_ALIAS_TERMS, PHASE_PRESETS]) table.clear();
   notebookPrefixes.clear();
   const settings = conventions && typeof conventions === "object" ? conventions : {};
   for (const entry of Array.isArray(settings.precursor_aliases) ? settings.precursor_aliases : []) {
@@ -22,6 +22,14 @@ function configureCatalog(conventions = {}) {
     if (!label || PRECURSOR_ORDER.has(label)) continue;
     PRECURSOR_ORDER.set(label, PRECURSOR_ORDER.size);
     for (const alias of [label, ...textList(entry.aliases)]) PRECURSOR_ALIASES.set(precursorKey(alias), label);
+  }
+  for (const entry of Array.isArray(settings.solvent_aliases) ? settings.solvent_aliases : []) {
+    const label = typeof entry?.label === "string" ? entry.label.trim() : "";
+    if (!label || SOLVENT_ORDER.has(label)) continue;
+    SOLVENT_ORDER.set(label, SOLVENT_ORDER.size);
+    const terms = [...new Set([label, ...textList(entry.aliases)])];
+    SOLVENT_ALIAS_TERMS.set(label, terms);
+    for (const alias of terms) SOLVENT_ALIASES.set(precursorKey(alias), label);
   }
   const phases = settings.phase_presets && typeof settings.phase_presets === "object" ? settings.phase_presets : {};
   for (const [project, list] of Object.entries(phases)) PHASE_PRESETS.set(project, textList(list).slice(0, 20));
@@ -105,8 +113,21 @@ function canonicalPrecursor(value) {
   return PRECURSOR_ALIASES.get(precursorKey(raw)) || raw;
 }
 
+function canonicalSolvent(value) {
+  const raw = String(value ?? "").trim();
+  return SOLVENT_ALIASES.get(precursorKey(raw)) || raw;
+}
+
+function solventSearchTerms(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return [];
+  const canon = canonicalSolvent(raw);
+  const mapped = [...SOLVENT_ALIASES.entries()].filter(([, target]) => target === canon).map(([key]) => key);
+  return [...new Set([raw, canon, ...(SOLVENT_ALIAS_TERMS.get(canon) || []), ...mapped])];
+}
+
 function conditionValue(record, field) {
-  return field === "precursor" ? recordPrecursors(record).map(canonicalPrecursor).join(" + ") : field === "solvent" ? recordSolvents(record).join(" + ") : record[field] ?? "";
+  return field === "precursor" ? recordPrecursors(record).map(canonicalPrecursor).join(" + ") : field === "solvent" ? conditionMembers(record, "solvent").join(" + ") : record[field] ?? "";
 }
 
 function recordPrecursors(record) {
@@ -116,7 +137,7 @@ function recordPrecursors(record) {
 function conditionMembers(record, field) {
   if (String(field).startsWith("key:")) return keyFieldMembers(record, field);
   if (field === "precursor") return recordPrecursors(record).map(canonicalPrecursor);
-  if (field === "solvent") return recordSolvents(record);
+  if (field === "solvent") return [...new Set(recordSolvents(record).map(canonicalSolvent).filter(Boolean))];
   return [String(conditionValue(record, field))];
 }
 
@@ -126,11 +147,22 @@ function recordSolvents(record) {
 }
 
 function materialSummary(record) {
-  const amounts = new Map((record.material_amounts || []).map(item => [item.name, item]));
-  return recordSolvents(record).map(name => {
-    const item = amounts.get(name);
-    return name + (item ? ` (${item.amount} ${item.unit})` : "");
-  }).join(" + ");
+  const amountList = Array.isArray(record.material_amounts) ? record.material_amounts : [];
+  const amounts = new Map(amountList.map(item => [item.name, item]));
+  const merged = new Map();
+  for (const rawName of recordSolvents(record)) {
+    const canon = canonicalSolvent(rawName) || rawName;
+    const matched = amounts.get(rawName)
+      ?? amounts.get(canon)
+      ?? amountList.find(item => (canonicalSolvent(item.name) || item.name) === canon);
+    const current = merged.get(canon);
+    if (!merged.has(canon)) {
+      merged.set(canon, matched ? {amount: matched.amount, unit: matched.unit} : null);
+    } else if (!current && matched) {
+      merged.set(canon, {amount: matched.amount, unit: matched.unit});
+    }
+  }
+  return [...merged.entries()].map(([name, item]) => name + (item ? ` (${item.amount} ${item.unit})` : "")).join(" + ");
 }
 
 function resultSummary(record) {
@@ -166,9 +198,10 @@ function recordMatchesPayload(record, payload) {
   });
 }
 
-function compareConditionValues(a, b, locale = "zh-CN") {
-  // Configured precursor names keep their configured order; everything else follows in natural order.
-  const rank = value => PRECURSOR_ORDER.get(value) ?? Infinity;
+function compareConditionValues(a, b, locale = "zh-CN", field = "precursor") {
+  // Configured names keep their configured order; everything else follows in natural order.
+  const orderMap = field === "solvent" ? SOLVENT_ORDER : PRECURSOR_ORDER;
+  const rank = value => orderMap.get(value) ?? Infinity;
   const left = rank(a), right = rank(b);
   if (left !== right) return left < right ? -1 : 1;
   return String(a).localeCompare(String(b), locale, {numeric: true});
@@ -332,7 +365,7 @@ function nearestIndex(points, x, order) {
 
 const escapeXml = value => String(value ?? "").replace(/[&<>"']/g, char => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[char]));
 const plotFormatNumber = value => Number(value.toPrecision(6)).toString();
-const EXPORT_SERIES_COLORS = ["#246ac3", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"];
+const EXPORT_SERIES_COLORS = ["#246ac3", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#0d9488", "#b45309", "#7c3aed", "#be185d"];
 
 // Peak-preserving min/max pixel-bucket decimation for dense SVG polylines.
 // Keeps [first, min, max, last] in original index order per X bucket and preserves X turnarounds on cyclic scans.
@@ -510,7 +543,8 @@ function filterRecords(records, filters) {
       } else {
         if (BUILTIN_OF[filters.condition.field] && !builtinEnabled(record.project_id, filters.condition.field)) return false;
         const members = conditionMembers(record, filters.condition.field);
-        if (!(members.length ? members : [""]).includes(filters.condition.value)) return false;
+        const targetValue = filters.condition.field === "solvent" ? canonicalSolvent(filters.condition.value) : filters.condition.value;
+        if (!(members.length ? members : [""]).includes(targetValue)) return false;
       }
     }
     // A built-in switched off for the selected project no longer filters (its hidden control may keep an old value).
@@ -524,7 +558,8 @@ function filterRecords(records, filters) {
       if (!filters[field]) continue;
       if (field === "status") { if (!conditionMembers(record, field).includes(filters[field])) return false; continue; }
       const own = applies(field, true);
-      if (own === false || (own && !conditionMembers(record, field).includes(filters[field]))) return false;
+      const filterVal = field === "solvent" ? canonicalSolvent(filters[field]) : filters[field];
+      if (own === false || (own && !conditionMembers(record, field).includes(filterVal))) return false;
     }
     for (const [field, low, high] of [["temperature", filters.tempMin ?? "", filters.tempMax ?? ""], ["duration", filters.timeMin ?? "", filters.timeMax ?? ""]]) {
       const own = applies(field, low !== "" || high !== "");
@@ -559,7 +594,10 @@ function filterRecords(records, filters) {
     let text = byKey?.get(cacheKey);
     if (text === undefined) {
       const uses = field => builtinEnabled(record.project_id, field);
-      text = [record.sample_id, record.experiment_no, canonicalExperimentNo(record.experiment_no, record.project_id), ...(uses("precursor") ? conditionMembers(record, "precursor") : []), record.series, record.project_name, I18n.recordLabel(record, "project_name", filters.language), I18n.recordLabel(record, "sample_id", filters.language),
+      const rawSolvents = recordSolvents(record);
+      const canonSolvents = conditionMembers(record, "solvent");
+      const solventSearchTokens = uses("materials") ? [...new Set([...rawSolvents, ...canonSolvents, record.solvent || "", record.ligand || "", ...rawSolvents.flatMap(solventSearchTerms), ...canonSolvents.flatMap(solventSearchTerms)])] : [];
+      text = [record.sample_id, record.experiment_no, canonicalExperimentNo(record.experiment_no, record.project_id), ...(uses("precursor") ? conditionMembers(record, "precursor") : []), ...solventSearchTokens, record.series, record.project_name, I18n.recordLabel(record, "project_name", filters.language), I18n.recordLabel(record, "sample_id", filters.language),
         I18n.recordLabel(record, "series", filters.language), record.experiment_date, uses("precursor") ? record.precursor : "",
         uses("materials") ? materialSummary(record) : "", record.notes, I18n.recordLabel(record, "notes", filters.language), record.status, I18n.translate(record.status, filters.language),
         ...result.phases, ...result.morphologies, result.conclusion, resultConfirmation(record, filters.language),
@@ -909,14 +947,14 @@ function decodeTiff(buffer) {
   return image;
 }
 
-if (typeof module !== "undefined") module.exports = {resultSummary, resultConfirmation, materialSummary, recordMatchesPayload, filterRecords, groupRecords, comparisonRows, niceTicks, prepareSeries, nearestIndex, decimatePolylinePoints, sanitizeExportFilename, buildStandalonePlotSvg, snipBackground, processSeries, inferCategoryFromFilename, canonicalPrecursor, canonicalExperimentNo, configureCatalog, configureProjects, builtinEnabled, builtinLabel, builtinCaption, keyFieldsOf, keyFieldValue, keyFieldId, compareExperimentNo, compareConditionValues, missingConditions, decodeTiff, invalidateSearchCache};
+if (typeof module !== "undefined") module.exports = {resultSummary, resultConfirmation, materialSummary, recordMatchesPayload, filterRecords, groupRecords, comparisonRows, niceTicks, prepareSeries, nearestIndex, decimatePolylinePoints, sanitizeExportFilename, buildStandalonePlotSvg, snipBackground, processSeries, inferCategoryFromFilename, canonicalPrecursor, canonicalSolvent, canonicalExperimentNo, configureCatalog, configureProjects, builtinEnabled, builtinLabel, builtinCaption, keyFieldsOf, keyFieldValue, keyFieldId, compareExperimentNo, compareConditionValues, missingConditions, decodeTiff, invalidateSearchCache};
 if (typeof document !== "undefined") initialize();
 
 function initialize() {
   const $ = id => document.getElementById(id);
   // Dynamic dimensions live in the linked stylesheet to respect the inline-style CSP.
   const cssRules = [...($("catalog-style")?.sheet?.cssRules || [])];
-  const [layoutStyle, tooltipStyle, imageStageStyle] = [".workspace-layout", ".plot-tooltip", ".image-preview-stage"]
+  const [layoutStyle, tooltipStyle, recordsTooltipStyle, imageStageStyle] = [".workspace-layout", ".plot-tooltip", "#records-pattern-plot .plot-tooltip", ".image-preview-stage"]
     .map(selector => cssRules.find(rule => rule.selectorText === selector)?.style);
   let language = "zh";
   try { language = localStorage.getItem("catalog-language") === "en" ? "en" : "zh"; } catch {}
@@ -952,6 +990,12 @@ function initialize() {
   const PREVIEWABLE_RE = /\.(csv|tsv|txt|xy|asc|png|jpe?g|gif|webp|tiff?|pdf)$/i;
   let workspaceCsvFiles = [], overlaySlots = new Map(), overlayScope = "", overlayLayout = "stack", activePlot = null;
   let plotZoomRange = null, plotZoomFile = "", plotBrush = null, plotClipSeq = 0;
+  const RECORDS_OVERLAY_MAX = 12, RECORDS_GRID_PAGE_SIZE = 12;
+  let recordsPatternsOpen = false, recordsPatternScope = "filtered", recordsPatternKind = "", recordsPatternMode = "overlay", recordsPatternLayout = "stack";
+  const recordsPatternPrefs = {method: null, normalize: true, window: 4};
+  let recordsPatternWavelength = "", recordsPatternZoomRange = null, recordsPatternBrush = null, recordsActivePlot = null;
+  let recordsPatternSlots = new Map(), recordsPatternPinned = new Set(), recordsPatternFileChoice = new Map();
+  let recordsPatternBatch = 0, recordsPatternGridPage = 0, recordsPatternVersion = 0, recordsPatternFocusRecordId = "";
   const previewAxes = new Map(), shareRowsMap = new Map();
   const dialogReturnFocus = new WeakMap();
   function showModalDialog(dialog) {
@@ -1288,6 +1332,7 @@ function initialize() {
     $("empty-new").hidden = archived || !noRecords;
     $("sync-state").textContent = loaded ? "● " + t("数据已从本机读取") : t(loadError ? "本地服务连接失败" : "读取中");
     renderDashboard(active, experiments, showDashboard);
+    renderRecordsPatterns({showPanel: !workspaceView && !showDashboard});
     if (workspaceView) renderWorkspace(active, keepWorkspaceControls);
     else syncWorkspaceUploadTarget();
     syncRoute();
@@ -1307,12 +1352,13 @@ function initialize() {
       const panelId = `samples-${escape(group.records[0].id)}`;
       const addButton = `<button class="quiet" data-add-sample="${escape(group.number)}" data-project="${escape(group.projectId)}" ${archived ? "disabled" : ""} aria-label="${escape(t("为 {sample} 添加样品", {sample: group.number}))}"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>${t("添加样品")}</button>`;
       const statuses = [...new Set(group.records.map(record => record.status))].map(statusTag).join("");
+      const groupPlotBtn = files.length ? `<button type="button" class="quiet row-pattern-btn" data-open-pattern-group="${escape(group.key)}" title="${escape(t("查看数据图"))}" aria-label="${escape(t("查看数据图") + " · " + group.number)}"><svg class="icon" aria-hidden="true"><use href="#i-peaks"/></svg><span>${escape(t("看图"))}</span></button>` : "";
       return `<tr class="experiment-group ${open ? "is-expanded" : ""}" data-experiment="${escape(group.number)}" data-project="${escape(group.projectId)}">
         <td class="check-cell"><button class="group-toggle" data-expand="${escape(group.key)}" aria-expanded="${open}" ${open ? `aria-controls="${panelId}"` : ""} aria-label="${escape(t(open ? "收起 {sample}" : "展开 {sample}", {sample: group.number}))}"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button></td>
         <td><button class="sample-link" data-expand="${escape(group.key)}" aria-expanded="${open}" ${open ? `aria-controls="${panelId}"` : ""}>${escape(group.number)}</button><span class="subline">${escape(countText)}${!projectId ? " · " + escape(projectLabel(group.projectId)) : ""}</span></td>
         <td class="group-value col-precursor">${groupCell(group, "precursor", summary)}</td><td class="numeric col-temperature">${groupCell(group, "temperature", summary)}</td><td class="numeric col-duration">${groupCell(group, "duration", summary)}</td>
         <td class="group-value col-materials">${groupCell(group, "solvent", summary)}</td>
-        <td class="file-types">${files.length ? fileTags(files) : `<span class="muted">${t("未关联")}</span>`}<span class="subline">${escape(t("{count} 个附件", {count: files.length}))}</span></td><td class="status-cell">${statuses}</td>
+        <td class="file-types">${files.length ? fileTags(files) : `<span class="muted">${t("未关联")}</span>`}<span class="subline">${escape(t("{count} 个附件", {count: files.length}))}${groupPlotBtn}</span></td><td class="status-cell">${statuses}</td>
         <td>${open ? "" : addButton}</td></tr>` +
         (open ? `<tr class="expansion-row"><td colspan="9"><section class="sample-panel" id="${panelId}" aria-label="${escape(group.number + " · " + t("样品与数据"))}">
           <div class="sample-panel-header"><div><h3>${t("样品与数据")}</h3><span>${escape(countText)}<span class="panel-separator">/</span>${escape(t("{count} 个附件", {count: files.length}))}</span></div>${addButton}</div>
@@ -1351,7 +1397,9 @@ function initialize() {
       const label = value === "" ? t("尚未记录") : value + unit;
       const links = [...groups.values()].map(group => `<button class="condition-experiment" data-condition-experiment="${escape(group.key)}" aria-label="${escape(t("打开实验 {sample}", {sample: group.number}) + (!projectId ? " · " + projectLabel(group.projectId) : ""))}">${escape(group.number)}${!projectId ? `<small>${escape(projectLabel(group.projectId))}</small>` : ""}</button>`);
       const moreKey = JSON.stringify([projectId, field, value]);
-      return `<tr><th scope="row"><button class="condition-filter ${value === "" ? "muted" : ""}" data-condition-value="${escape(value)}" aria-label="${escape(t("查看此条件下的实验") + " · " + label)}">${escape(label)}</button></th><td class="condition-count">${groups.size}</td><td><div class="condition-experiments">${links.slice(0, 8).join("")}</div>${links.length > 8 ? `<details class="condition-more" data-condition-more="${escape(moreKey)}" ${expandedConditions.has(moreKey) ? "open" : ""}><summary>${t("更多实验")}</summary><div class="condition-experiments">${links.slice(8).join("")}</div></details>` : ""}</td></tr>`;
+      const hasFiles = [...groups.values()].some(group => group.records.some(record => record.files.length > 0));
+      const patternBtn = hasFiles ? `<button type="button" class="quiet condition-pattern-btn" data-condition-patterns="${escape(value)}" title="${escape(t("直接查看此条件的数据图"))}" aria-label="${escape(t("直接查看此条件的数据图") + " · " + label)}"><svg class="icon" aria-hidden="true"><use href="#i-peaks"/></svg></button>` : "";
+      return `<tr><th scope="row"><div class="condition-row-cell"><button class="condition-filter ${value === "" ? "muted" : ""}" data-condition-value="${escape(value)}" aria-label="${escape(t("查看此条件下的实验") + " · " + label)}">${escape(label)}</button>${patternBtn}</div></th><td class="condition-count">${groups.size}</td><td><div class="condition-experiments">${links.slice(0, 8).join("")}</div>${links.length > 8 ? `<details class="condition-more" data-condition-more="${escape(moreKey)}" ${expandedConditions.has(moreKey) ? "open" : ""}><summary>${t("更多实验")}</summary><div class="condition-experiments">${links.slice(8).join("")}</div></details>` : ""}</td></tr>`;
     }).join("") || `<tr><td colspan="3" class="condition-empty">${t(loaded ? "还没有实验记录" : "正在读取实验记录…")}</td></tr>`;
     const statuses = ["待补全", "已记录", "待表征", "已完成"].map(label => ({label, count: samples.filter(record => record.status === label).length}));
     let offset = 0;
@@ -1618,13 +1666,15 @@ function initialize() {
     const labels = stack && series.length > 1 ? prepared.lines.map(line => `<text class="series-label" x="${R - 4}" y="${(sy(line.low + line.offset) - 6).toFixed(1)}" text-anchor="end">${escape(line.label)}</text>`).join("") : "";
     const notes = [background && t("扣背底"), normalize && t("已归一化"), stack && t("堆叠偏移")].filter(Boolean);
     const yTitle = notes.length ? yLabel + (language === "en" ? ` (${notes.join(", ")})` : `（${notes.join("，")}）`) : yLabel;
-    const multiple = series.length > 1, interactive = container === $("workspace-preview");
+    const isRecordsContainer = container === $("records-pattern-plot");
+    const multiple = series.length > 1, interactive = container === $("workspace-preview") || isRecordsContainer;
+    const shortcutsId = isRecordsContainer ? "records-plot-shortcuts" : "plot-shortcuts";
     const clipId = `plot-clip-${++plotClipSeq}`;
-    const keyboard = interactive ? 'tabindex="0" aria-describedby="plot-shortcuts"' : "";
+    const keyboard = interactive ? `tabindex="0" aria-describedby="${shortcutsId}"` : "";
     const brush = interactive && !scatter ? `<rect class="plot-brush" x="${L}" y="${T}" width="0" height="${B - T}" hidden/>` : "";
     const hover = interactive ? `<g class="plot-hover" hidden><line class="plot-cursor" y1="${T}" y2="${B}"/>${prepared.lines.map(line => `<circle class="plot-dot ${multiple ? `series-fill-${line.slot}` : ""}" r="4"/>`).join("")}</g>` : "";
     const html = `<svg class="csv-plot${interactive && !scatter ? " is-zoomable" : ""}" viewBox="0 0 ${VW} ${VH}" ${keyboard} role="img" aria-label="${escape(t("曲线预览"))}"><title>${escape(t("曲线预览"))}</title><defs><clipPath id="${clipId}"><rect x="${L}" y="${T}" width="${R - L}" height="${B - T}"/></clipPath></defs><g class="plot-axis">${grid}<line class="plot-baseline" x1="${L}" x2="${R}" y1="${B}" y2="${B}"/><text x="${L}" y="16">${escape(yTitle)}</text><text x="${(L + R) / 2}" y="310" text-anchor="middle">${escape(xLabel)}</text></g><g clip-path="url(#${clipId})">${lines}</g>${labels}${brush}${hover}</svg>` +
-      (interactive ? `<div class="plot-tooltip" hidden></div><span class="sr-only" id="plot-shortcuts">${escape(t("在图上横向拖动可放大区间，双击重置。使用左右方向键逐点查看，按住 Shift 每次移动 10 点，按 Esc 隐藏读数。"))}</span>` : "");
+      (interactive ? `<div class="plot-tooltip" hidden></div><span class="sr-only" id="${shortcutsId}">${escape(t("在图上横向拖动可放大区间，双击重置。使用左右方向键逐点查看，按住 Shift 每次移动 10 点，按 Esc 隐藏读数。"))}</span>` : "");
     return {html, state: {prepared, renderedLines, sx, sy, L, R, T, B, VW, VH, xmin, xmax, ymin, ymax, dataXmin, dataXmax, zoomed, stack, xTicks, yTicks, xLabel, yTitle, bragg, multiple, processed: background || normalize, activePointIndex: -1, readout: null}};
   }
 
@@ -2027,8 +2077,610 @@ function initialize() {
       <td class="col-materials">${display(materialSummary(record))}</td>
       <td class="file-types">${record.files.length ? fileTags(record.files) : `<span class="muted">${t("未关联")}</span>`}</td>` :
       `<td class="sample-conditions">${conditions.filter(([, value]) => value !== "" && value != null).map(([label, value]) => `<span><small>${escape(label)}</small>${escape(value)}</span>`).join("") || `<span class="muted">${t("尚未记录")}</span>`}${resultSummary(record).confirmation ? `<div class="sample-result-line" title="${escape(resultSummary(record).conclusion)}">${escape([...resultSummary(record).phases, ...resultSummary(record).morphologies].join(" / ") || t("结果摘要"))} · ${escape(resultConfirmation(record, language))}</div>` : ""}</td>
-      <td class="sample-files">${files || `<span class="muted">${t("未关联")}</span>`}${record.files.length > 2 ? `<button class="more-files" data-open="${escape(record.id)}">${t("查看全部 {count} 个文件", {count: record.files.length})}</button>` : ""}</td>`}
+      <td class="sample-files">${files || `<span class="muted">${t("未关联")}</span>`}${record.files.length > 2 ? `<button class="more-files" data-open="${escape(record.id)}">${t("查看全部 {count} 个文件", {count: record.files.length})}</button>` : ""}${record.files.length ? `<button type="button" class="quiet row-pattern-btn" data-open-pattern-sample="${escape(record.id)}" title="${escape(t("查看数据图"))}" aria-label="${escape(t("查看数据图") + " · " + recordLabel(record, "sample_id"))}"><svg class="icon" aria-hidden="true"><use href="#i-peaks"/></svg><span>${escape(t("看图"))}</span></button>` : ""}</td>`}
       <td>${statusTag(record.status)}</td><td><button class="open-record" data-open="${escape(record.id)}" aria-label="${escape(t("查看 {sample}", {sample: recordLabel(record, "sample_id")}))}"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button></td></tr>`;
+  }
+
+  async function mapWithConcurrency(items, limit, fn) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({length: Math.min(Math.max(1, limit), items.length)}, async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await fn(items[index], index);
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  }
+
+  function recordConditionChips(record) {
+    const pid = record.project_id;
+    const parts = [];
+    if (builtinEnabled(pid, "precursor")) {
+      const val = conditionValue(record, "precursor");
+      if (val) parts.push(val);
+    }
+    if (builtinEnabled(pid, "temperature") && record.temperature !== null && record.temperature !== undefined) {
+      parts.push(`${record.temperature} °C`);
+    }
+    if (builtinEnabled(pid, "duration") && record.duration !== null && record.duration !== undefined) {
+      parts.push(`${record.duration} min`);
+    }
+    if (builtinEnabled(pid, "materials")) {
+      const mat = materialSummary(record);
+      if (mat) parts.push(mat);
+    }
+    const phases = resultSummary(record).phases;
+    if (phases.length) parts.push(phases.join(" / "));
+    return parts.join(" · ");
+  }
+
+  function recordsPatternCandidatePool() {
+    const useSelected = recordsPatternScope === "selected" && selected.size > 0;
+    const pool = useSelected ? visible.filter(record => selected.has(record.id)) : visible;
+    return pool.filter(record => Array.isArray(record.files) && record.files.length > 0);
+  }
+
+  function pickRecordsPatternKind(pool) {
+    const kindSampleSets = new Map();
+    for (const record of pool) {
+      for (const file of record.files) {
+        if (!kindSampleSets.has(file.kind)) kindSampleSets.set(file.kind, new Set());
+        kindSampleSets.get(file.kind).add(record.id);
+      }
+    }
+    const availableKinds = [...kindSampleSets.keys()];
+    if (!availableKinds.length) return {kind: "", kindSampleSets};
+    const filterKind = $("filter-kind")?.value || "";
+    if (filterKind && filterKind !== "none" && kindSampleSets.has(filterKind)) {
+      recordsPatternKind = filterKind;
+      return {kind: filterKind, kindSampleSets};
+    }
+    if (recordsPatternKind && kindSampleSets.has(recordsPatternKind)) {
+      return {kind: recordsPatternKind, kindSampleSets};
+    }
+    const hasTextSpectrum = k => pool.some(r => r.files.some(f => f.kind === k && TEXT_SPECTRUM_RE.test(f.name)));
+    const hasImageFile = k => pool.some(r => r.files.some(f => f.kind === k && /\.(png|jpe?g|gif|webp|tiff?)$/i.test(f.name)));
+    const chosen = (kindSampleSets.has("XRD") ? "XRD" : "")
+      || availableKinds.find(hasTextSpectrum)
+      || availableKinds.find(hasImageFile)
+      || availableKinds[0];
+    recordsPatternKind = chosen;
+    return {kind: chosen, kindSampleSets};
+  }
+
+  function chosenFileForRecord(record, kind, preferText = false) {
+    const files = (record.files || []).filter(file => !kind || file.kind === kind);
+    if (!files.length) return null;
+    const choiceKey = `${record.id}|${kind}`;
+    const savedId = recordsPatternFileChoice.get(choiceKey);
+    if (savedId) {
+      const found = files.find(file => file.id === savedId);
+      if (found && (!preferText || TEXT_SPECTRUM_RE.test(found.name))) return found;
+    }
+    if (preferText) {
+      const textFile = files.find(file => TEXT_SPECTRUM_RE.test(file.name));
+      if (textFile) return textFile;
+    }
+    return files.find(file => PREVIEWABLE_RE.test(file.name)) || files[0];
+  }
+
+  function assignRecordsOverlaySlot(fileId) {
+    if (recordsPatternSlots.has(fileId)) return recordsPatternSlots.get(fileId);
+    if (recordsPatternSlots.size >= RECORDS_OVERLAY_MAX) return -1;
+    const used = new Set(recordsPatternSlots.values());
+    let slot = 0;
+    while (used.has(slot)) slot++;
+    recordsPatternSlots.set(fileId, slot);
+    return slot;
+  }
+
+  function toggleRecordsOverlayFile(fileId, checked) {
+    if (!checked) {
+      recordsPatternSlots.delete(fileId);
+      recordsPatternPinned.delete(fileId);
+      return;
+    }
+    if (recordsPatternSlots.has(fileId)) {
+      recordsPatternPinned.add(fileId);
+      return;
+    }
+    if (recordsPatternSlots.size >= RECORDS_OVERLAY_MAX) {
+      toast(t("最多同时叠加 {max} 条曲线", {max: RECORDS_OVERLAY_MAX}));
+      return;
+    }
+    assignRecordsOverlaySlot(fileId);
+    recordsPatternPinned.add(fileId);
+  }
+
+  function drawRecordsPlotHover(svg, x, pointIndex = null) {
+    const state = recordsActivePlot, panel = $("records-pattern-plot");
+    if (!svg || !state || !panel) return;
+    const hover = svg.querySelector(".plot-hover"), dots = hover?.querySelectorAll(".plot-dot") || [];
+    const tip = panel.querySelector(".plot-tooltip");
+    if (!hover || !tip) return;
+    const rows = state.prepared.lines.map((line, index) => {
+      const tol = (line.maxX - line.minX) * 0.005;
+      const outside = x < line.minX - tol || x > line.maxX + tol;
+      const dot = dots[index];
+      if (outside) { dot?.toggleAttribute("hidden", true); return {line}; }
+      const at = index === 0 && pointIndex !== null ? pointIndex : nearestIndex(line.points, x, line.order);
+      const [px, py] = line.points[at];
+      const viewTol = (state.xmax - state.xmin) * 0.005;
+      const outOfView = state.zoomed && (px < state.xmin - viewTol || px > state.xmax + viewTol);
+      dot?.toggleAttribute("hidden", outOfView);
+      if (index === 0) state.activePointIndex = at;
+      if (!outOfView && dot) {
+        dot.setAttribute("cx", state.sx(px).toFixed(1));
+        dot.setAttribute("cy", Math.max(state.T, Math.min(state.B, state.sy(py + line.offset))).toFixed(1));
+      }
+      return {line, x: px, value: py, y: line.raw[at]?.[1] ?? py};
+    });
+    const first = rows[0];
+    const cursorX = first.x !== undefined && rows.every(row => row.x === undefined || row.x === first.x) ? first.x : x;
+    const cursor = hover.querySelector(".plot-cursor"), cx = Math.max(state.L, Math.min(state.R, state.sx(cursorX)));
+    cursor.setAttribute("x1", cx.toFixed(1)); cursor.setAttribute("x2", cx.toFixed(1));
+    hover.removeAttribute("hidden");
+    const spacing = px => state.bragg && recordsPatternWavelength && px > 0 && px < 180
+      ? ` · d = ${(Number(recordsPatternWavelength) / (2 * Math.sin(px * Math.PI / 360))).toFixed(4)} Å` : "";
+    tip.innerHTML = `<strong>${escape(state.xLabel)} ${plotNumber(cursorX)}${state.multiple ? "" : spacing(first.x)}</strong>` + rows.slice().reverse().map(({line, x, y, value}) => {
+      const name = state.multiple ? `<i class="series-swatch series-bg-${line.slot}"></i>${escape(line.label)}` : "";
+      if (x === undefined) return `<span>${name}<b>—</b><small>${escape(t("超出范围"))}</small></span>`;
+      const position = state.multiple ? `<small>x = ${plotNumber(x)}${spacing(x)}</small>` : "";
+      return `<span>${name}${position}<b>${plotNumber(state.processed ? value : y)}</b>${state.processed ? `<small>${t("原始")} ${plotNumber(y)}</small>` : ""}</span>`;
+    }).join("");
+    state.readout = {x, pointIndex};
+    tip.hidden = false;
+    const rect = svg.getBoundingClientRect(), panelRect = panel.getBoundingClientRect();
+    const left = rect.left - panelRect.left + cx * rect.width / state.VW;
+    const rawY = first.value === undefined ? state.T : Math.max(state.T, Math.min(state.B, state.sy(first.value + first.line.offset)));
+    const top = rect.top - panelRect.top + rawY * rect.height / state.VH;
+    const tipW = tip.offsetWidth || 0, tipH = tip.offsetHeight || 0;
+    const desiredLeft = left + 14 + tipW > panelRect.width - 4 && left - tipW - 14 >= 4
+      ? left - tipW - 14
+      : Math.max(4, Math.min(left + 14, panelRect.width - tipW - 4));
+    const desiredTop = top - tipH - 10 < 4 && top + 14 + tipH <= panelRect.height - 4
+      ? top + 14
+      : Math.max(4, top - tipH - 10);
+    recordsTooltipStyle?.setProperty("left", `${desiredLeft}px`);
+    recordsTooltipStyle?.setProperty("top", `${desiredTop}px`);
+  }
+
+  function hideRecordsPlotHover() {
+    if (recordsActivePlot) recordsActivePlot.readout = null;
+    $("records-pattern-plot")?.querySelector(".plot-hover")?.setAttribute("hidden", "");
+    const tip = $("records-pattern-plot")?.querySelector(".plot-tooltip");
+    if (tip) tip.hidden = true;
+  }
+
+  function showRecordsPlotHover(event) {
+    const svg = event.target.closest?.(".csv-plot"), state = recordsActivePlot;
+    if (!svg || !state) return;
+    const rect = svg.getBoundingClientRect();
+    const vx = (event.clientX - rect.left) / rect.width * state.VW;
+    if (!rect.width || vx < state.L || vx > state.R) return hideRecordsPlotHover();
+    drawRecordsPlotHover(svg, state.xmin + (vx - state.L) / (state.R - state.L) * (state.xmax - state.xmin));
+  }
+
+  function recordsPlotExportSpec() {
+    if (!recordsActivePlot) return null;
+    const kindLabel = recordsPatternKind ? I18n.dataKind(recordsPatternKind, language) : t("数据预览");
+    const title = `${kindLabel} · ${t("叠加对比")}`;
+    const subtitle = recordsActivePlot.zoomed
+      ? t("显示区间 {min}–{max}", {min: plotNumber(recordsActivePlot.xmin), max: plotNumber(recordsActivePlot.xmax)})
+      : "";
+    const svgText = buildStandalonePlotSvg(recordsActivePlot, {title, subtitle});
+    if (!svgText) return null;
+    const stem = sanitizeExportFilename(`${recordsPatternKind || "spectrum"}_filtered_overlay`);
+    return {svgText, stem};
+  }
+
+  function exportRecordsPlotSvg() {
+    const spec = recordsPlotExportSpec();
+    if (!spec) return;
+    triggerBlobDownload(new Blob([spec.svgText], {type: "image/svg+xml;charset=utf-8"}), `${spec.stem}.svg`);
+    toast(t("已导出 SVG 谱图。"));
+  }
+
+  function exportRecordsPlotPng() {
+    const spec = recordsPlotExportSpec();
+    if (!spec) return;
+    const wMatch = spec.svgText.match(/\bwidth="(\d+(?:\.\d+)?)"/);
+    const hMatch = spec.svgText.match(/\bheight="(\d+(?:\.\d+)?)"/);
+    const baseW = Math.max(1, Math.round(Number(wMatch?.[1] || recordsActivePlot?.VW || 780)));
+    const baseH = Math.max(1, Math.round(Number(hMatch?.[1] || recordsActivePlot?.VH || 320)));
+    const scale = Math.min(2, 4096 / Math.max(baseW, baseH));
+    const fail = () => toast(t("导出 PNG 失败，请改用 SVG 导出。"));
+    try {
+      const bytes = new TextEncoder().encode(spec.svgText);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const dataUrl = `data:image/svg+xml;base64,${btoa(binary)}`;
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(baseW * scale));
+          canvas.height = Math.max(1, Math.round(baseH * scale));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return fail();
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(blob => {
+            if (!blob) return fail();
+            triggerBlobDownload(blob, `${spec.stem}.png`);
+            toast(t("已导出 PNG 谱图。"));
+          }, "image/png");
+        } catch { fail(); }
+      };
+      img.onerror = fail;
+      img.src = dataUrl;
+    } catch { fail(); }
+  }
+
+  function miniSpectrumSvg(data, slot = 0) {
+    const points = processSeries(data.points, {normalize: true});
+    if (!points.length) return `<span class="muted">${escape(t("无法预览此文件"))}</span>`;
+    let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+    for (const [x, y] of points) {
+      if (x < xmin) xmin = x;
+      if (x > xmax) xmax = x;
+      if (y < ymin) ymin = y;
+      if (y > ymax) ymax = y;
+    }
+    const W = 280, H = 136, L = 12, R = W - 12, T = 10, B = H - 22;
+    const dx = xmax - xmin || 1, dy = ymax - ymin || 1;
+    const decimated = decimatePolylinePoints(points, 240);
+    const poly = decimated.map(([x, y]) => {
+      const px = L + (xmin === xmax ? 0.5 : (x - xmin) / dx) * (R - L);
+      const py = B - (ymin === ymax ? 0.5 : (y - ymin) / dy) * (B - T);
+      return `${px.toFixed(1)},${py.toFixed(1)}`;
+    }).join(" ");
+    return `<svg class="csv-plot pattern-mini-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escape(t("曲线预览"))}"><g class="plot-axis"><line class="plot-baseline" x1="${L}" x2="${R}" y1="${B}" y2="${B}"/><text x="${L}" y="${H - 6}" text-anchor="start">${escape(plotNumber(xmin))}</text><text x="${R}" y="${H - 6}" text-anchor="end">${escape(plotNumber(xmax))}</text></g><polyline class="series-${slot % 12}" points="${poly}"/></svg>`;
+  }
+
+  async function renderRecordsPatterns({showPanel = true} = {}) {
+    const toggleBtn = $("toggle-records-patterns");
+    const countBadge = $("records-pattern-count");
+    const panel = $("records-pattern-panel");
+    if (!toggleBtn || !panel) return;
+    const withFilesAll = visible.filter(record => Array.isArray(record.files) && record.files.length > 0);
+    toggleBtn.disabled = withFilesAll.length === 0;
+    const toggleLabel = toggleBtn.querySelector("span");
+    if (toggleLabel) toggleLabel.textContent = t(recordsPatternsOpen ? "收起数据图" : "查看数据图");
+    toggleBtn.setAttribute("aria-expanded", String(Boolean(recordsPatternsOpen && showPanel)));
+    if (countBadge) countBadge.textContent = withFilesAll.length ? String(withFilesAll.length) : "";
+
+    if (!recordsPatternsOpen || !showPanel) {
+      panel.hidden = true;
+      recordsPatternVersion++;
+      recordsActivePlot = null;
+      return;
+    }
+
+    panel.hidden = false;
+    const version = ++recordsPatternVersion;
+
+    const scopeWrap = $("records-pattern-scope");
+    if (selected.size > 0) {
+      scopeWrap.hidden = false;
+    } else {
+      scopeWrap.hidden = true;
+      recordsPatternScope = "filtered";
+    }
+    for (const btn of scopeWrap.querySelectorAll("[data-pattern-scope]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.patternScope === recordsPatternScope));
+    }
+
+    const pool = recordsPatternCandidatePool();
+    $("records-pattern-summary").textContent = t("共 {count} 条含数据样品", {count: pool.length});
+
+    const {kind, kindSampleSets} = pickRecordsPatternKind(pool);
+    const kindsBar = $("records-pattern-kinds");
+    kindsBar.innerHTML = [...kindSampleSets.entries()].map(([k, set]) => {
+      const pressed = k === kind;
+      return `<button type="button" data-pattern-kind="${escape(k)}" aria-pressed="${pressed}"><span>${escape(I18n.dataKind(k, language))}</span><b>${set.size}</b></button>`;
+    }).join("");
+
+    const emptyEl = $("records-pattern-empty");
+    const overlayWrap = $("records-pattern-overlay-wrap");
+    const gridWrap = $("records-pattern-grid-wrap");
+    const noticesEl = $("records-pattern-notices");
+    noticesEl.innerHTML = "";
+
+    if (!pool.length || !kind) {
+      overlayWrap.hidden = true;
+      gridWrap.hidden = true;
+      emptyEl.hidden = false;
+      emptyEl.textContent = t("当前筛选结果中没有可预览的数据文件。");
+      recordsActivePlot = null;
+      return;
+    }
+
+    const kindRecords = pool.filter(record => record.files.some(file => file.kind === kind));
+    const spectrumRecords = kindRecords.filter(record => record.files.some(file => file.kind === kind && TEXT_SPECTRUM_RE.test(file.name)));
+    const hasSpectra = spectrumRecords.length > 0;
+    let autoSwitchedToGrid = false;
+    if (!hasSpectra && recordsPatternMode === "overlay") {
+      recordsPatternMode = "grid";
+      autoSwitchedToGrid = true;
+    }
+
+    for (const btn of $("records-pattern-mode").querySelectorAll("[data-pattern-mode]")) {
+      const modeVal = btn.dataset.patternMode;
+      btn.disabled = modeVal === "overlay" && !hasSpectra;
+      btn.setAttribute("aria-pressed", String(modeVal === recordsPatternMode));
+    }
+
+    if (autoSwitchedToGrid) {
+      noticesEl.innerHTML = `<p class="preview-warning">${escape(t("当前筛选的 {kind} 中没有可绘图的文本谱图，已切换为卡片网格。", {kind: I18n.dataKind(kind, language)}))}</p>`;
+    }
+
+    emptyEl.hidden = true;
+
+    if (recordsPatternMode === "overlay") {
+      overlayWrap.hidden = false;
+      gridWrap.hidden = true;
+
+      const availableFileIds = new Set();
+      const recordFileEntries = spectrumRecords.map(record => {
+        const textFiles = record.files.filter(file => file.kind === kind && TEXT_SPECTRUM_RE.test(file.name));
+        const chosen = chosenFileForRecord(record, kind, true) || textFiles[0];
+        for (const f of textFiles) availableFileIds.add(f.id);
+        return {record, textFiles, chosen};
+      });
+
+      for (const fileId of [...recordsPatternSlots.keys()]) {
+        if (!availableFileIds.has(fileId)) {
+          recordsPatternSlots.delete(fileId);
+          recordsPatternPinned.delete(fileId);
+        }
+      }
+
+      if (recordsPatternFocusRecordId) {
+        const focused = recordFileEntries.find(item => item.record.id === recordsPatternFocusRecordId);
+        if (focused?.chosen) {
+          if (!recordsPatternSlots.has(focused.chosen.id) && recordsPatternSlots.size >= RECORDS_OVERLAY_MAX) {
+            const evict = [...recordsPatternSlots.keys()].find(id => !recordsPatternPinned.has(id)) || [...recordsPatternSlots.keys()][0];
+            if (evict) recordsPatternSlots.delete(evict);
+          }
+          assignRecordsOverlaySlot(focused.chosen.id);
+          recordsPatternPinned.add(focused.chosen.id);
+          const idx = recordFileEntries.indexOf(focused);
+          if (idx >= 0) recordsPatternBatch = Math.floor(idx / RECORDS_OVERLAY_MAX);
+        }
+        recordsPatternFocusRecordId = "";
+      }
+
+      const totalBatches = Math.max(1, Math.ceil(recordFileEntries.length / RECORDS_OVERLAY_MAX));
+      if (recordsPatternBatch >= totalBatches) recordsPatternBatch = totalBatches - 1;
+      if (recordsPatternBatch < 0) recordsPatternBatch = 0;
+      const batchStart = recordsPatternBatch * RECORDS_OVERLAY_MAX;
+      const batchItems = recordFileEntries.slice(batchStart, batchStart + RECORDS_OVERLAY_MAX);
+
+      if (recordsPatternSlots.size === 0) {
+        for (const item of batchItems.slice(0, 6)) {
+          if (item.chosen) assignRecordsOverlaySlot(item.chosen.id);
+        }
+      }
+
+      const samplesBox = $("records-pattern-samples");
+      const batchNav = totalBatches > 1
+        ? `<button type="button" class="quiet" data-pattern-batch="-1" ${recordsPatternBatch === 0 ? "disabled" : ""}>${escape(t("上一批"))}</button><span>${escape(t("第 {page} / {total} 页", {page: recordsPatternBatch + 1, total: totalBatches}))}</span><button type="button" class="quiet" data-pattern-batch="1" ${recordsPatternBatch + 1 >= totalBatches ? "disabled" : ""}>${escape(t("下一批"))}</button>`
+        : "";
+      samplesBox.innerHTML = batchItems.map(({record, textFiles, chosen}) => {
+        const slot = recordsPatternSlots.get(chosen.id);
+        const active = slot !== undefined;
+        const swatch = active ? `<i class="series-swatch series-bg-${slot}"></i>` : `<i class="series-swatch empty"></i>`;
+        const fileSelect = textFiles.length > 1
+          ? `<select data-pattern-record-file="${escape(record.id)}" aria-label="${escape(recordLabel(record, "sample_id"))}">${textFiles.map(f => `<option value="${escape(f.id)}" ${f.id === chosen.id ? "selected" : ""}>${escape(f.name)}</option>`).join("")}</select>`
+          : "";
+        return `<label class="pattern-sample-chip ${active ? "is-active" : ""}" title="${escape(recordLabel(record, "sample_id") + " · " + chosen.name)}"><input type="checkbox" data-pattern-overlay-file="${escape(chosen.id)}" ${active ? "checked" : ""}>${swatch}<span>${escape(recordLabel(record, "sample_id"))}</span>${fileSelect}</label>`;
+      }).join("") + batchNav;
+
+      const selectedEntries = [];
+      for (const entry of recordFileEntries) {
+        if (entry.chosen && recordsPatternSlots.has(entry.chosen.id)) {
+          selectedEntries.push({...entry, slot: recordsPatternSlots.get(entry.chosen.id)});
+        }
+      }
+      selectedEntries.sort((a, b) => a.slot - b.slot);
+
+      const plotBox = $("records-pattern-plot");
+      const controlsBox = $("records-pattern-controls");
+      const legendBox = $("records-pattern-legend");
+
+      if (!selectedEntries.length) {
+        controlsBox.innerHTML = "";
+        plotBox.innerHTML = `<p class="records-pattern-empty">${escape(t("请至少勾选一条曲线。"))}</p>`;
+        legendBox.innerHTML = "";
+        recordsActivePlot = null;
+        return;
+      }
+
+      plotBox.innerHTML = `<p class="records-pattern-empty">${escape(t("正在加载数据图…"))}</p>`;
+
+      const loaded = await mapWithConcurrency(selectedEntries, 4, async entry => {
+        const data = await previewData(entry.chosen.id).catch(() => null);
+        return {entry, data};
+      });
+      if (version !== recordsPatternVersion || !recordsPatternsOpen) return;
+
+      const isXrdKind = kind === "XRD";
+      const aligned = item => Boolean(item?.background?.length && item.background.length === item.points.length);
+      const hasFileBkg = loaded.some(({data}) => aligned(data));
+      let method = recordsPatternPrefs.method ?? (isXrdKind ? "file" : "none");
+      if (method === "file" && !hasFileBkg) method = "snip";
+      const options = {
+        method,
+        background: method !== "none",
+        normalize: recordsPatternPrefs.normalize,
+        window: recordsPatternPrefs.window,
+      };
+
+      const series = [];
+      const activeLegendEntries = [];
+      for (const {entry, data} of loaded) {
+        if (!data?.points?.length) continue;
+        const fromFile = options.method === "file" && aligned(data);
+        const pts = processSeries(data.points, {...options, backgroundValues: fromFile ? data.background : null});
+        const label = recordLabel(entry.record, "sample_id");
+        series.push({
+          id: entry.chosen.id,
+          slot: entry.slot,
+          label,
+          data,
+          raw: data.points,
+          points: pts,
+          xLabel: axisName(data.labels?.[0], "x"),
+          yLabel: axisName(data.labels?.[1], "y"),
+          bragg: hasBraggAngle(entry.chosen, data),
+          fromFile,
+        });
+        activeLegendEntries.push(entry);
+      }
+
+      const axes = [...new Set(series.map(line => line.xLabel))];
+      const xLabel = axes.join(" / ");
+      const bragg = axes.length === 1 && series.every(line => line.bragg);
+      const unit = series.length && series.every(line => line.bragg) ? "°" : "";
+
+      if (axes.length > 1) {
+        noticesEl.innerHTML += `<p class="preview-warning">${escape(t("注意：叠图曲线的横轴列名不一致（{axes}），请核对单位。", {axes: xLabel}))}</p>`;
+      }
+
+      const rendered = series.length
+        ? plotSvg(series, {
+            stack: recordsPatternLayout === "stack",
+            ...options,
+            xLabel,
+            yLabel: series[0].yLabel,
+            bragg,
+            container: plotBox,
+            xRange: recordsPatternZoomRange,
+          })
+        : {html: `<p class="records-pattern-empty">${escape(t("无法预览此文件"))}</p>`, state: null};
+
+      if (rendered.state && !rendered.state.zoomed && recordsPatternZoomRange) recordsPatternZoomRange = null;
+      recordsActivePlot = rendered.state;
+
+      const wavelengthChoices = [["", t("不换算 d")], ["1.54056", "Cu Kα (1.5406 Å)"], ["1.78897", "Co Kα (1.7890 Å)"],
+        ["0.71073", "Mo Kα (0.7107 Å)"], ["1.54184", "Cu Kα avg (1.5418 Å)"], ["0.55941", "Ag Kα (0.5594 Å)"]];
+      const wavelengthHtml = bragg
+        ? `<label class="preview-wavelength"><span>${escape(t("波长"))}</span><select id="records-pattern-wavelength">${wavelengthChoices.map(([val, lbl]) => `<option value="${val}" ${val === recordsPatternWavelength ? "selected" : ""}>${escape(lbl)}</option>`).join("")}</select></label>`
+        : "";
+      const needsWindow = series.some(item => !item.fromFile);
+      const exportBtns = rendered.state
+        ? `<div class="plot-actions">${rendered.state.zoomed ? `<button type="button" class="plot-action-btn is-active" data-records-reset-zoom>${escape(t("重置区间"))}</button>` : ""}<button type="button" class="plot-action-btn" data-records-export-svg title="${escape(t("导出 SVG"))}"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span>${escape(t("导出 SVG"))}</span></button><button type="button" class="plot-action-btn" data-records-export-png title="${escape(t("导出 PNG"))}"><svg class="icon" aria-hidden="true"><use href="#i-image"/></svg><span>${escape(t("导出 PNG"))}</span></button></div>`
+        : "";
+      controlsBox.innerHTML = `<div class="preview-switch" role="group" aria-label="${escape(t("排列方式"))}"><button type="button" data-records-layout="stack" aria-pressed="${recordsPatternLayout === "stack"}">${escape(t("堆叠"))}</button><button type="button" data-records-layout="overlay" aria-pressed="${recordsPatternLayout === "overlay"}">${escape(t("重叠"))}</button></div>`
+        + `<div class="preview-switch plot-method" role="group" aria-label="${escape(t("去背景方法"))}"><span class="switch-label">${escape(t("背底"))}</span>${[["none", "不扣除"], ["file", "文件 bkg 列"], ["snip", "SNIP 自动估计"]].map(([val, lbl]) => `<button type="button" data-records-method="${val}" aria-pressed="${options.method === val}" ${val === "file" && !hasFileBkg ? `disabled title="${escape(t("没有可用的 bkg 列"))}"` : ""}>${escape(t(lbl))}</button>`).join("")}</div>`
+        + `<label class="plot-window" ${options.background && needsWindow ? "" : "hidden"}><span>${escape(t("窗口"))}</span><select data-records-window>${[0.5, 1, 2, 4].map(val => `<option value="${val}" ${val === options.window ? "selected" : ""}>±${val}${unit}</option>`).join("")}</select></label>`
+        + `<label class="overlay-normalize"><input type="checkbox" data-records-normalize ${options.normalize ? "checked" : ""}>${escape(t("归一化"))}</label>`
+        + wavelengthHtml
+        + exportBtns;
+
+      plotBox.innerHTML = rendered.html;
+      legendBox.innerHTML = activeLegendEntries.map(entry => {
+        const cond = recordConditionChips(entry.record);
+        const groupKey = groupRecords([entry.record])[0]?.key || "";
+        return `<div class="pattern-legend-item"><i class="series-swatch series-bg-${entry.slot}"></i><div><strong><button type="button" class="sample-link" data-open="${escape(entry.record.id)}">${escape(recordLabel(entry.record, "sample_id"))}</button></strong><small title="${escape(cond)}">${escape(cond || entry.chosen.name)}</small><small>${escape(entry.chosen.name)}</small></div><button type="button" class="quiet" data-pattern-workspace="${escape(groupKey)}" data-pattern-sample="${escape(entry.record.id)}" data-pattern-file="${escape(entry.chosen.id)}" title="${escape(t("切换至工作台查看"))}">${escape(t("工作台"))}</button></div>`;
+      }).join("");
+      return;
+    }
+
+    // Grid mode
+    overlayWrap.hidden = true;
+    gridWrap.hidden = false;
+    recordsActivePlot = null;
+
+    const totalPages = Math.max(1, Math.ceil(kindRecords.length / RECORDS_GRID_PAGE_SIZE));
+    if (recordsPatternGridPage >= totalPages) recordsPatternGridPage = totalPages - 1;
+    if (recordsPatternGridPage < 0) recordsPatternGridPage = 0;
+    const pageStart = recordsPatternGridPage * RECORDS_GRID_PAGE_SIZE;
+    const pageRecords = kindRecords.slice(pageStart, pageStart + RECORDS_GRID_PAGE_SIZE);
+
+    const gridBox = $("records-pattern-grid");
+    const pagerBox = $("records-pattern-pager");
+    if (totalPages > 1) {
+      pagerBox.hidden = false;
+      pagerBox.innerHTML = `<span>${escape(t("第 {page} / {total} 页", {page: recordsPatternGridPage + 1, total: totalPages}))}</span><div><button type="button" class="quiet" data-pattern-grid-page="-1" ${recordsPatternGridPage === 0 ? "disabled" : ""}>${escape(t("上一页"))}</button><button type="button" class="quiet" data-pattern-grid-page="1" ${recordsPatternGridPage + 1 >= totalPages ? "disabled" : ""}>${escape(t("下一页"))}</button></div>`;
+    } else {
+      pagerBox.hidden = true;
+      pagerBox.innerHTML = "";
+    }
+
+    const cardItems = pageRecords.map((record, idx) => {
+      const files = record.files.filter(file => file.kind === kind);
+      const chosen = chosenFileForRecord(record, kind, false) || files[0];
+      const isText = chosen && TEXT_SPECTRUM_RE.test(chosen.name);
+      const isImage = chosen && /\.(png|jpe?g|gif|webp)$/i.test(chosen.name);
+      const isTiff = chosen && /\.tiff?$/i.test(chosen.name);
+      const inOverlay = chosen && recordsPatternSlots.has(chosen.id);
+      const cond = recordConditionChips(record);
+      const groupKey = groupRecords([record])[0]?.key || "";
+      const fileSelect = files.length > 1
+        ? `<select data-pattern-record-file="${escape(record.id)}" aria-label="${escape(recordLabel(record, "sample_id"))}">${files.map(f => `<option value="${escape(f.id)}" ${f.id === chosen.id ? "selected" : ""}>${escape(f.name)}</option>`).join("")}</select>`
+        : "";
+      const previewHtml = isText
+        ? `<span class="muted">${escape(t("正在加载数据图…"))}</span>`
+        : isImage
+          ? `<img class="pattern-card-img" loading="lazy" src="api/files/${encodeURIComponent(chosen.id)}/preview" alt="${escape(recordLabel(record, "sample_id") + " · " + chosen.name)}">`
+          : isTiff
+            ? `<canvas class="pattern-card-canvas" data-tiff-file="${escape(chosen.id)}"></canvas>`
+            : `<a class="inline-file" href="api/files/${encodeURIComponent(chosen.id)}" download>${escape(chosen.name)}</a>`;
+      const overlayBtn = isText
+        ? `<button type="button" class="quiet ${inOverlay ? "is-active" : ""}" data-pattern-toggle-overlay="${escape(chosen.id)}">${escape(t(inOverlay ? "已加入叠图" : "加入叠图"))}</button>`
+        : "";
+      return {
+        record,
+        chosen,
+        isText,
+        isTiff,
+        slot: idx,
+        html: `<article class="pattern-card" data-pattern-card="${escape(record.id)}"><div class="pattern-card-head"><div class="pattern-card-title"><strong><button type="button" class="sample-link" data-open="${escape(record.id)}">${escape(recordLabel(record, "sample_id"))}</button></strong><small title="${escape(chosen.name)}">${escape(chosen.name)}</small></div>${fileSelect}</div>${cond ? `<div class="pattern-card-meta">${escape(cond)}</div>` : ""}<div class="pattern-card-preview" data-card-preview="${escape(chosen.id)}">${previewHtml}</div><div class="pattern-card-actions">${overlayBtn}<button type="button" class="quiet" data-pattern-workspace="${escape(groupKey)}" data-pattern-sample="${escape(record.id)}" data-pattern-file="${escape(chosen.id)}">${escape(t("切换至工作台查看"))}</button></div></article>`,
+      };
+    });
+
+    gridBox.innerHTML = cardItems.map(item => item.html).join("");
+
+    const asyncTasks = cardItems.filter(item => item.isText || item.isTiff);
+    await mapWithConcurrency(asyncTasks, 4, async item => {
+      if (version !== recordsPatternVersion || !recordsPatternsOpen || recordsPatternMode !== "grid") return;
+      const box = [...gridBox.querySelectorAll("[data-card-preview]")].find(el => el.dataset.cardPreview === item.chosen.id);
+      if (!box) return;
+      if (item.isText) {
+        const data = await previewData(item.chosen.id).catch(() => null);
+        if (version !== recordsPatternVersion || !recordsPatternsOpen) return;
+        box.innerHTML = data?.points?.length ? miniSpectrumSvg(data, item.slot) : `<span class="muted">${escape(t("无法预览此文件"))}</span>`;
+      } else if (item.isTiff) {
+        try {
+          const res = await fetch(`api/files/${encodeURIComponent(item.chosen.id)}/preview`, {cache: "no-store", headers: {"X-Catalog-Local": "1"}});
+          if (!res.ok) throw new Error("fetch failed");
+          const buf = await res.arrayBuffer();
+          if (version !== recordsPatternVersion || !recordsPatternsOpen) return;
+          const decoded = decodeTiff(buf);
+          const canvas = box.querySelector("canvas");
+          if (canvas && decoded?.width && decoded?.height && decoded?.rgba) {
+            canvas.width = decoded.width;
+            canvas.height = decoded.height;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              const imgData = typeof ctx.createImageData === "function" ? ctx.createImageData(decoded.width, decoded.height) : new ImageData(decoded.width, decoded.height);
+              imgData.data.set(decoded.rgba);
+              ctx.putImageData(imgData, 0, 0);
+            }
+          }
+        } catch {
+          if (version === recordsPatternVersion && box) box.innerHTML = `<span class="muted">${escape(t("无法预览此文件"))}</span>`;
+        }
+      }
+    });
   }
 
   async function load({conditional = false} = {}) {
@@ -2077,7 +2729,7 @@ function initialize() {
     const series = editorSeriesValue();
     const scoped = records.filter(record => !projectId || (record.project_id || "default") === projectId);
     for (const [field, label] of [["series", ""], ["precursor", "全部前驱体"], ["solvent", "全部溶剂 / 配体"]]) {
-      const values = [...new Set(scoped.flatMap(record => field === "series" ? [record.series] : builtinEnabled(record.project_id, field) ? conditionMembers(record, field) : []).filter(Boolean))].sort((a, b) => compareConditionValues(a, b, language === "en" ? "en" : "zh-CN"));
+      const values = [...new Set(scoped.flatMap(record => field === "series" ? [record.series] : builtinEnabled(record.project_id, field) ? conditionMembers(record, field) : []).filter(Boolean))].sort((a, b) => compareConditionValues(a, b, language === "en" ? "en" : "zh-CN", field === "solvent" ? "solvent" : "precursor"));
       const options = values.map(value => `<option value="${escape(value)}">${escape(field === "series" ? recordLabel({series: value}, "series") : value)}</option>`).join("");
       if (field === "series") $("series-options").innerHTML = values.map(value => `<option value="${escape(recordLabel({series: value}, "series"))}" data-value="${escape(value)}"></option>`).join("");
       else if (field === "solvent") renderSolventChoices();
@@ -2322,8 +2974,9 @@ function initialize() {
 
   function conditionValues(field) {
     const numeric = field === "temperature" || field === "duration";
-    const normalize = value => numeric ? String(Number(value)) : field === "precursor" ? canonicalPrecursor(value) : value;
-    return [...new Set([...(conditionOptions[field] || []), ...(field === "solvent" ? conditionOptions.ligand || [] : []), ...(field === "precursor" ? records.flatMap(recordPrecursors) : [])].filter(value => value !== "" && value !== null && value !== undefined).map(normalize))].sort((a, b) => numeric ? Number(a) - Number(b) : compareConditionValues(a, b, language === "en" ? "en" : "zh-CN"));
+    const normalize = value => numeric ? String(Number(value)) : field === "precursor" ? canonicalPrecursor(value) : field === "solvent" ? canonicalSolvent(value) : value;
+    const extraSources = field === "solvent" ? (conditionOptions.ligand || []) : field === "precursor" ? records.flatMap(recordPrecursors) : [];
+    return [...new Set([...(conditionOptions[field] || []), ...extraSources].filter(value => value !== "" && value !== null && value !== undefined).map(normalize))].sort((a, b) => numeric ? Number(a) - Number(b) : compareConditionValues(a, b, language === "en" ? "en" : "zh-CN", field === "solvent" ? "solvent" : "precursor"));
   }
 
   function renderNumericChoices() {
@@ -2520,12 +3173,28 @@ function initialize() {
 
   function renderSolventChoices(chosen = selectedSolvents(), amounts = materialAmountDraft()) {
     const common = conditionValues("solvent");
-    const all = [...new Set([...common, ...chosen])];
+    const rawPresets = new Set([...(conditionOptions.solvent || []), ...(conditionOptions.ligand || [])]);
+    const chosenByCanon = new Map();
+    for (const value of chosen) chosenByCanon.set(canonicalSolvent(value), value);
+    const all = [];
+    const seen = new Set();
+    for (const value of common) {
+      const canon = canonicalSolvent(value);
+      const itemValue = chosenByCanon.get(canon) ?? value;
+      if (!seen.has(itemValue)) { seen.add(itemValue); all.push(itemValue); }
+    }
+    for (const value of chosen) {
+      if (!seen.has(value)) { seen.add(value); all.push(value); }
+    }
     const orderOf = new Map(all.map((value, idx) => [value, idx]));
     const makeRow = value => {
-      const selected = chosen.includes(value), item = amounts.find(entry => entry.name === value);
+      const selected = chosen.includes(value);
+      const canon = canonicalSolvent(value);
+      const item = amounts.find(entry => entry.name === value) ?? amounts.find(entry => canonicalSolvent(entry.name) === canon);
+      const searchText = [value, canon, ...solventSearchTerms(value)].join(" ").toLocaleLowerCase();
+      const presetName = rawPresets.has(value) ? value : rawPresets.has(canon) ? canon : "";
       const unitOptions = ["mL", "mmol", "g"].map(unit => `<option value="${unit}" ${item?.unit === unit ? "selected" : ""}>${unit}</option>`).join("");
-      return `<div class="material-option" data-order="${orderOf.get(value)}" data-search="${escape(value.toLocaleLowerCase())}"><label><input type="checkbox" value="${escape(value)}" ${selected ? "checked" : ""}><span>${escape(value)}</span></label><div class="material-amount" ${selected ? "" : "hidden"}><input type="number" min="0" step="any" value="${escape(item?.amount ?? "")}" placeholder="${t("添加量")}" aria-label="${escape(t("{name} 添加量", {name: value}))}" ${selected ? "" : "disabled"}><select aria-label="${escape(t("{name} 单位", {name: value}))}" ${selected ? "" : "disabled"}>${unitOptions}</select></div>${common.includes(value) ? `<button type="button" class="remove-preset" data-delete-solvent="${escape(value)}" title="${escape(t("从常用删除 {name}", {name: value}))}" aria-label="${escape(t("从常用删除 {name}", {name: value}))}" ${saving || materialSaving || presetSaving ? "disabled" : ""}>×</button>` : ""}</div>`;
+      return `<div class="material-option" data-order="${orderOf.get(value)}" data-search="${escape(searchText)}"><label><input type="checkbox" value="${escape(value)}" ${selected ? "checked" : ""}><span>${escape(canon)}</span></label><div class="material-amount" ${selected ? "" : "hidden"}><input type="number" min="0" step="any" value="${escape(item?.amount ?? "")}" placeholder="${t("添加量")}" aria-label="${escape(t("{name} 添加量", {name: canon}))}" ${selected ? "" : "disabled"}><select aria-label="${escape(t("{name} 单位", {name: canon}))}" ${selected ? "" : "disabled"}>${unitOptions}</select></div>${presetName ? `<button type="button" class="remove-preset" data-delete-solvent="${escape(presetName)}" title="${escape(t("从常用删除 {name}", {name: presetName}))}" aria-label="${escape(t("从常用删除 {name}", {name: presetName}))}" ${saving || materialSaving || presetSaving ? "disabled" : ""}>×</button>` : ""}</div>`;
     };
     if (!all.length) {
       $("editor-solvents").innerHTML = `<span class="muted">${t("尚未记录")}</span>`;
@@ -2639,8 +3308,9 @@ function initialize() {
       if (materialSaving || presetSaving || saving) return;
       const name = input.value.trim();
       if (!name || name.length > 250 || /[\u0000-\u001f]/.test(name)) return showError(errorId, "条件选项不能为空，最多 250 个字符，不能包含控制字符。");
-      const key = precursor ? canonicalPrecursor(name) : name;
-      const existing = selected().find(value => (precursor ? canonicalPrecursor(value) : value) === key) ?? conditionValues(field).find(value => value === key);
+      const canonicalize = precursor ? canonicalPrecursor : canonicalSolvent;
+      const key = canonicalize(name);
+      const existing = selected().find(value => canonicalize(value) === key) ?? conditionValues(field).find(value => canonicalize(value) === key);
       const choice = existing ?? name;
       if (selected().length >= 20 && !selected().includes(choice)) return showError(errorId, precursor
         ? "请选择最多 20 项前驱体，每个名称最多 250 个字符。"
@@ -4259,18 +4929,37 @@ function initialize() {
   // ---- Catalog conventions in data/local-catalog.json (GET/PUT api/local-catalog) ----
   let conventionsRevision = "", conventionsBusy = false, conventionsDirty = false;
   // Aliases are edited as structured rows: a label and one alias per line, so names may contain "=" or commas.
+  const COMMON_SOLVENT_ALIASES = [
+    {label: "ODE", aliases: ["octadecene", "1-octadecene", "1-ODE", "octadec-1-ene"]},
+    {label: "OA", aliases: ["oleic acid", "oleicacid", "oleicacide", "cis-9-octadecenoic acid"]},
+    {label: "OLAM", aliases: ["oleylamine", "OAm", "OLA", "oleyl amine"]},
+    {label: "SA", aliases: ["stearic acid", "stearicacid", "octadecanoic acid"]},
+    {label: "TOP", aliases: ["trioctylphosphine", "tri-n-octylphosphine"]},
+    {label: "TOPO", aliases: ["trioctylphosphine oxide", "tri-n-octylphosphine oxide"]},
+    {label: "DMF", aliases: ["N,N-dimethylformamide", "dimethylformamide"]},
+    {label: "DMSO", aliases: ["dimethyl sulfoxide", "dimethylsulfoxide"]},
+    {label: "EtOH", aliases: ["ethanol", "ethyl alcohol"]},
+    {label: "MeOH", aliases: ["methanol", "methyl alcohol"]},
+    {label: "THF", aliases: ["tetrahydrofuran"]},
+  ];
   function aliasRowHtml(entry) {
     return `<div class="alias-row" data-alias-row>
       <label><span>${escape(t("显示名称"))}</span><input data-alias-label maxlength="250" value="${escape(entry.label || "")}"></label>
       <label><span>${escape(t("别名（每行一个）"))}</span><textarea data-alias-list rows="2" spellcheck="false">${escape((entry.aliases || []).join("\n"))}</textarea></label>
       <button type="button" class="quiet danger" data-remove-alias>${escape(t("删除"))}</button></div>`;
   }
-  function renderAliasRows(entries) {
-    $("conventions-aliases").innerHTML = (entries.length ? entries : [{label: "", aliases: []}]).map(aliasRowHtml).join("");
+  function renderAliasRowsIn(container, entries) {
+    container.innerHTML = (entries.length ? entries : [{label: "", aliases: []}]).map(aliasRowHtml).join("");
   }
-  function readAliasRows() {
+  function renderAliasRows(entries) {
+    renderAliasRowsIn($("conventions-aliases"), entries);
+  }
+  function renderSolventAliasRows(entries) {
+    renderAliasRowsIn($("conventions-solvent-aliases"), entries);
+  }
+  function readAliasRowsFrom(container) {
     const entries = [];
-    for (const [index, row] of [...$("conventions-aliases").querySelectorAll("[data-alias-row]")].entries()) {
+    for (const [index, row] of [...container.querySelectorAll("[data-alias-row]")].entries()) {
       const label = row.querySelector("[data-alias-label]").value.trim();
       const aliases = [...new Set(row.querySelector("[data-alias-list]").value.split(/\r?\n/).map(value => value.trim()).filter(Boolean))];
       if (!label && !aliases.length) continue;
@@ -4279,11 +4968,18 @@ function initialize() {
     }
     return entries;
   }
+  function readAliasRows() {
+    return readAliasRowsFrom($("conventions-aliases"));
+  }
+  function readSolventAliasRows() {
+    return readAliasRowsFrom($("conventions-solvent-aliases"));
+  }
   function parseConventions() {
     const prefixes = [...new Set($("conventions-prefixes").value.split(/[\s,，、]+/).map(value => value.trim()).filter(Boolean))];
     const invalid = prefixes.find(prefix => !/^[A-Za-z]{1,20}$/.test(prefix));
     if (invalid) throw new Error(t("编号前缀只能包含 1–20 个英文字母：{prefix}", {prefix: invalid}));
     const precursor_aliases = readAliasRows();
+    const solvent_aliases = readSolventAliasRows();
     let translations = {};
     const source = $("conventions-translations").value.trim();
     if (source) {
@@ -4293,7 +4989,7 @@ function initialize() {
         try { new RegExp(rule?.pattern, rule?.flags || ""); } catch { throw new Error(t("备注规则不是有效的正则表达式：{pattern}", {pattern: String(rule?.pattern)})); }
       }
     }
-    return {notebook_prefixes: prefixes, precursor_aliases, translations};
+    return {notebook_prefixes: prefixes, precursor_aliases, solvent_aliases, translations};
   }
   let conventionsBlocked = false;
   function fillConventions(result, {refresh = true} = {}) {
@@ -4302,8 +4998,9 @@ function initialize() {
     if (refresh && Array.isArray(result?.active_prefixes) && result.active_prefixes.map(String).sort().join(",") !== [...notebookPrefixes].sort().join(",")) {
       load().catch(() => {});
     }
-    const unrepresentable = (Array.isArray(catalog.precursor_aliases) ? catalog.precursor_aliases : [])
-      .some(entry => [entry.label, ...(entry.aliases || [])].some(value => /[\u0000-\u001f\u007f]/.test(String(value))))
+    const hasControlChar = entry => [entry.label, ...(entry.aliases || [])].some(value => /[\u0000-\u001f\u007f]/.test(String(value)));
+    const unrepresentable = (Array.isArray(catalog.precursor_aliases) ? catalog.precursor_aliases : []).some(hasControlChar)
+      || (Array.isArray(catalog.solvent_aliases) ? catalog.solvent_aliases : []).some(hasControlChar)
       || (Array.isArray(catalog.notebook_prefixes) ? catalog.notebook_prefixes : []).some(prefix => !/^[A-Za-z]{1,20}$/.test(String(prefix)));
     conventionsBlocked = result?.error_kind === "unparsable" || (Boolean(result?.error) && result?.error_kind !== "prefix_conflict") || unrepresentable;
     if (result?.error) showError("conventions-error", result.error);
@@ -4312,6 +5009,8 @@ function initialize() {
     $("conventions-prefixes").value = (catalog.notebook_prefixes || []).join(", ");
     const aliasEntries = Array.isArray(catalog.precursor_aliases) ? catalog.precursor_aliases : [];
     renderAliasRows(aliasEntries);
+    const solventAliasEntries = Array.isArray(catalog.solvent_aliases) ? catalog.solvent_aliases : [];
+    renderSolventAliasRows(solventAliasEntries);
 
     const translations = catalog.translations || {};
     $("conventions-translations").value = Object.keys(translations).some(key => Object.keys(translations[key] || {}).length) ? JSON.stringify(translations, null, 2) : "";
@@ -4320,7 +5019,7 @@ function initialize() {
   function syncConventionsControls() {
     for (const control of $("conventions-dialog").querySelectorAll("button,input,textarea")) control.disabled = conventionsBusy;
     if (!conventionsBusy && conventionsBlocked) {
-      for (const control of $("conventions-dialog").querySelectorAll("input,textarea,#save-conventions,#add-alias-row,[data-remove-alias]")) control.disabled = true;
+      for (const control of $("conventions-dialog").querySelectorAll("input,textarea,#save-conventions,#add-alias-row,#add-solvent-alias-row,#load-common-solvent-aliases,[data-remove-alias]")) control.disabled = true;
     }
   }
   async function openConventions() {
@@ -4348,6 +5047,45 @@ function initialize() {
     if (!remove || conventionsBusy) return;
     remove.closest("[data-alias-row]").remove();
     conventionsDirty = true;
+  });
+  $("add-solvent-alias-row").addEventListener("click", () => {
+    if (conventionsBusy) return;
+    $("conventions-solvent-aliases").insertAdjacentHTML("beforeend", aliasRowHtml({label: "", aliases: []}));
+    conventionsDirty = true;
+    $("conventions-solvent-aliases").lastElementChild.querySelector("[data-alias-label]").focus();
+  });
+  $("conventions-solvent-aliases").addEventListener("click", event => {
+    const remove = event.target.closest("[data-remove-alias]");
+    if (!remove || conventionsBusy) return;
+    remove.closest("[data-alias-row]").remove();
+    conventionsDirty = true;
+  });
+  $("load-common-solvent-aliases").addEventListener("click", () => {
+    if (conventionsBusy || conventionsBlocked) return;
+    let existingRows = [];
+    try {
+      existingRows = readSolventAliasRows();
+    } catch (error) {
+      return showError("conventions-error", error.message);
+    }
+    const claimed = new Set();
+    for (const row of existingRows) {
+      for (const term of [row.label, ...(row.aliases || [])]) claimed.add(precursorKey(term));
+    }
+    const toAdd = [];
+    for (const preset of COMMON_SOLVENT_ALIASES) {
+      const terms = [preset.label, ...preset.aliases].map(precursorKey);
+      if (terms.some(key => claimed.has(key))) continue;
+      for (const key of terms) claimed.add(key);
+      toAdd.push({label: preset.label, aliases: [...preset.aliases]});
+    }
+    if (!toAdd.length) {
+      return toast(t("常见溶剂别名已全部存在，未新增。"));
+    }
+    const merged = [...existingRows, ...toAdd];
+    renderSolventAliasRows(merged);
+    conventionsDirty = true;
+    toast(t("已载入 {count} 组常见溶剂别名。", {count: toAdd.length}));
   });
   for (const type of ["input", "change"]) $("conventions-dialog").addEventListener(type, () => { conventionsDirty = true; });
   $("save-conventions").addEventListener("click", async () => {
@@ -5597,7 +6335,7 @@ function initialize() {
     render();
   });
 
-  function changeView(isArchived, kind = "", condition = null) {
+  function changeView(isArchived, kind = "", condition = null, {openPatterns = false} = {}) {
     workspaceView = false;
     previewVersion++;
     archived = isArchived;
@@ -5605,6 +6343,11 @@ function initialize() {
     dashboardTab = isArchived || kind || condition ? "records" : "overview";
     $("filter-kind").value = kind;
     selected.clear();
+    recordsPatternBatch = 0;
+    recordsPatternGridPage = 0;
+    recordsPatternZoomRange = null;
+    if (isArchived) recordsPatternsOpen = false;
+    else if (openPatterns) { recordsPatternsOpen = true; recordsPatternScope = "filtered"; }
     render();
     if (matchMedia("(max-width: 720px)").matches) {
       document.body.classList.add("sidebar-collapsed");
@@ -5637,6 +6380,13 @@ function initialize() {
   $("dashboard-condition-table").addEventListener("click", event => {
     const experiment = event.target.closest("[data-condition-experiment]");
     if (experiment) return openWorkspace(experiment.dataset.conditionExperiment);
+    const patternBtn = event.target.closest("[data-condition-patterns]");
+    if (patternBtn) {
+      clearRecordFilters();
+      changeView(false, "", {field: $("dashboard-condition-field").value, value: patternBtn.dataset.conditionPatterns}, {openPatterns: true});
+      $("records-pattern-panel")?.scrollIntoView({behavior: "smooth", block: "nearest"});
+      return;
+    }
     const button = event.target.closest("[data-condition-value]");
     if (button) { clearRecordFilters(); changeView(false, "", {field: $("dashboard-condition-field").value, value: button.dataset.conditionValue}); }
   });
@@ -6000,8 +6750,230 @@ function initialize() {
     }
     const add = event.target.closest("[data-add-sample]");
     if (add) return edit(null, false, add.dataset.addSample, add.dataset.project);
+    const pickPreferredFile = files => files.find(f => f.kind === "XRD" && TEXT_SPECTRUM_RE.test(f.name))
+      || files.find(f => TEXT_SPECTRUM_RE.test(f.name))
+      || files.find(f => PREVIEWABLE_RE.test(f.name))
+      || files[0];
+    const patternGroupBtn = event.target.closest("[data-open-pattern-group]");
+    if (patternGroupBtn) {
+      const group = groupRecords(visible).find(g => g.key === patternGroupBtn.dataset.openPatternGroup);
+      const targetRec = group?.records.find(r => r.files.some(f => f.kind === "XRD" && TEXT_SPECTRUM_RE.test(f.name)))
+        || group?.records.find(r => r.files.some(f => TEXT_SPECTRUM_RE.test(f.name)))
+        || group?.records.find(r => r.files.length > 0);
+      if (targetRec) {
+        const preferred = pickPreferredFile(targetRec.files);
+        recordsPatternsOpen = true;
+        recordsPatternScope = "filtered";
+        recordsPatternFocusRecordId = targetRec.id;
+        if (preferred?.kind) recordsPatternKind = preferred.kind;
+        renderRecordsPatterns({showPanel: true});
+        $("records-pattern-panel")?.scrollIntoView({behavior: "smooth", block: "nearest"});
+      }
+      return;
+    }
+    const patternSampleBtn = event.target.closest("[data-open-pattern-sample]");
+    if (patternSampleBtn) {
+      const targetRec = visible.find(r => r.id === patternSampleBtn.dataset.openPatternSample);
+      if (targetRec) {
+        const preferred = pickPreferredFile(targetRec.files);
+        recordsPatternsOpen = true;
+        recordsPatternScope = "filtered";
+        recordsPatternFocusRecordId = targetRec.id;
+        if (preferred?.kind) recordsPatternKind = preferred.kind;
+        renderRecordsPatterns({showPanel: true});
+        $("records-pattern-panel")?.scrollIntoView({behavior: "smooth", block: "nearest"});
+      }
+      return;
+    }
     const button = event.target.closest("[data-open]");
     if (button) openDetail(button.dataset.open);
+  });
+
+  $("toggle-records-patterns")?.addEventListener("click", () => {
+    recordsPatternsOpen = !recordsPatternsOpen;
+    render();
+    if (recordsPatternsOpen) $("records-pattern-panel")?.scrollIntoView({behavior: "smooth", block: "nearest"});
+  });
+  $("close-records-patterns")?.addEventListener("click", () => {
+    recordsPatternsOpen = false;
+    render();
+  });
+  $("records-pattern-panel")?.addEventListener("click", event => {
+    const scopeBtn = event.target.closest("[data-pattern-scope]");
+    if (scopeBtn) {
+      recordsPatternScope = scopeBtn.dataset.patternScope;
+      recordsPatternBatch = 0;
+      recordsPatternGridPage = 0;
+      recordsPatternZoomRange = null;
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const modeBtn = event.target.closest("[data-pattern-mode]");
+    if (modeBtn && !modeBtn.disabled) {
+      recordsPatternMode = modeBtn.dataset.patternMode;
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const kindBtn = event.target.closest("[data-pattern-kind]");
+    if (kindBtn) {
+      recordsPatternKind = kindBtn.dataset.patternKind;
+      recordsPatternBatch = 0;
+      recordsPatternGridPage = 0;
+      recordsPatternZoomRange = null;
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const batchBtn = event.target.closest("[data-pattern-batch]");
+    if (batchBtn && !batchBtn.disabled) {
+      recordsPatternBatch += Number(batchBtn.dataset.patternBatch);
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const pageBtn = event.target.closest("[data-pattern-grid-page]");
+    if (pageBtn && !pageBtn.disabled) {
+      recordsPatternGridPage += Number(pageBtn.dataset.patternGridPage);
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const toggleOverlayBtn = event.target.closest("[data-pattern-toggle-overlay]");
+    if (toggleOverlayBtn) {
+      const fid = toggleOverlayBtn.dataset.patternToggleOverlay;
+      toggleRecordsOverlayFile(fid, !recordsPatternSlots.has(fid));
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const layoutBtn = event.target.closest("[data-records-layout]");
+    if (layoutBtn) {
+      recordsPatternLayout = layoutBtn.dataset.recordsLayout;
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const methodBtn = event.target.closest("[data-records-method]");
+    if (methodBtn && !methodBtn.disabled) {
+      recordsPatternPrefs.method = methodBtn.dataset.recordsMethod;
+      return renderRecordsPatterns({showPanel: true});
+    }
+    if (event.target.closest("[data-records-reset-zoom]")) {
+      recordsPatternZoomRange = null;
+      return renderRecordsPatterns({showPanel: true});
+    }
+    if (event.target.closest("[data-records-export-svg]")) return exportRecordsPlotSvg();
+    if (event.target.closest("[data-records-export-png]")) return exportRecordsPlotPng();
+    const wsBtn = event.target.closest("[data-pattern-workspace]");
+    if (wsBtn) {
+      openWorkspace(wsBtn.dataset.patternWorkspace);
+      if (wsBtn.dataset.patternSample) workspaceSample = wsBtn.dataset.patternSample;
+      if (recordsPatternKind) workspaceKind = recordsPatternKind;
+      if (wsBtn.dataset.patternFile) workspaceFile = wsBtn.dataset.patternFile;
+      render();
+      return;
+    }
+    const openBtn = event.target.closest("[data-open]");
+    if (openBtn) return openDetail(openBtn.dataset.open);
+  });
+  $("records-pattern-panel")?.addEventListener("change", event => {
+    const overlayCheck = event.target.closest("[data-pattern-overlay-file]");
+    if (overlayCheck) {
+      toggleRecordsOverlayFile(overlayCheck.dataset.patternOverlayFile, overlayCheck.checked);
+      return renderRecordsPatterns({showPanel: true});
+    }
+    const fileSel = event.target.closest("[data-pattern-record-file]");
+    if (fileSel) {
+      const recId = fileSel.dataset.patternRecordFile;
+      const prevChosen = chosenFileForRecord(visible.find(r => r.id === recId) || {id: recId, files: []}, recordsPatternKind, recordsPatternMode === "overlay");
+      recordsPatternFileChoice.set(`${recId}|${recordsPatternKind}`, fileSel.value);
+      if (prevChosen && recordsPatternSlots.has(prevChosen.id)) {
+        const oldSlot = recordsPatternSlots.get(prevChosen.id);
+        recordsPatternSlots.delete(prevChosen.id);
+        recordsPatternSlots.set(fileSel.value, oldSlot);
+      }
+      return renderRecordsPatterns({showPanel: true});
+    }
+    if (event.target.matches("[data-records-normalize]")) {
+      recordsPatternPrefs.normalize = event.target.checked;
+      return renderRecordsPatterns({showPanel: true});
+    }
+    if (event.target.matches("[data-records-window]")) {
+      recordsPatternPrefs.window = Number(event.target.value);
+      return renderRecordsPatterns({showPanel: true});
+    }
+    if (event.target.id === "records-pattern-wavelength") {
+      recordsPatternWavelength = event.target.value;
+      const readout = recordsActivePlot?.readout;
+      if (readout) drawRecordsPlotHover($("records-pattern-plot")?.querySelector(".csv-plot"), readout.x, readout.pointIndex);
+    }
+  });
+  $("records-pattern-plot")?.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    const svg = event.target.closest?.(".csv-plot.is-zoomable"), state = recordsActivePlot;
+    if (!svg || !state) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const vx = (event.clientX - rect.left) / rect.width * state.VW;
+    if (vx < state.L || vx > state.R) return;
+    recordsPatternBrush = {svg, pointerId: event.pointerId, startClientX: event.clientX, startVx: vx, curVx: vx, dragging: false};
+    try { svg.setPointerCapture?.(event.pointerId); } catch {}
+  });
+  $("records-pattern-plot")?.addEventListener("pointermove", event => {
+    const svg = event.target.closest?.(".csv-plot"), state = recordsActivePlot;
+    if (recordsPatternBrush && state && recordsPatternBrush.svg === svg) {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const rawVx = (event.clientX - rect.left) / rect.width * state.VW;
+      recordsPatternBrush.curVx = Math.max(state.L, Math.min(state.R, rawVx));
+      if (!recordsPatternBrush.dragging && Math.abs(event.clientX - recordsPatternBrush.startClientX) > 8) {
+        recordsPatternBrush.dragging = true;
+        hideRecordsPlotHover();
+      }
+      if (recordsPatternBrush.dragging) {
+        const brush = svg.querySelector(".plot-brush");
+        if (brush) {
+          const x0 = Math.min(recordsPatternBrush.startVx, recordsPatternBrush.curVx);
+          const w = Math.abs(recordsPatternBrush.curVx - recordsPatternBrush.startVx);
+          brush.setAttribute("x", x0.toFixed(1));
+          brush.setAttribute("width", w.toFixed(1));
+          brush.removeAttribute("hidden");
+        }
+        return;
+      }
+    }
+    showRecordsPlotHover(event);
+  });
+  function finishRecordsPlotBrush(apply) {
+    if (!recordsPatternBrush) return;
+    const brush = recordsPatternBrush, state = recordsActivePlot;
+    recordsPatternBrush = null;
+    brush.svg.querySelector(".plot-brush")?.setAttribute("hidden", "");
+    if (!apply || !brush.dragging || !state) return;
+    const minVx = Math.min(brush.startVx, brush.curVx);
+    const maxVx = Math.max(brush.startVx, brush.curVx);
+    if (maxVx - minVx <= 2) return;
+    const x1 = state.xmin + (minVx - state.L) / (state.R - state.L) * (state.xmax - state.xmin);
+    const x2 = state.xmin + (maxVx - state.L) / (state.R - state.L) * (state.xmax - state.xmin);
+    if (Number.isFinite(x1) && Number.isFinite(x2) && x2 > x1) {
+      recordsPatternZoomRange = {min: x1, max: x2};
+      renderRecordsPatterns({showPanel: true});
+    }
+  }
+  $("records-pattern-plot")?.addEventListener("pointerup", () => finishRecordsPlotBrush(true));
+  $("records-pattern-plot")?.addEventListener("pointercancel", () => finishRecordsPlotBrush(false));
+  $("records-pattern-plot")?.addEventListener("dblclick", event => {
+    if (event.target.closest?.(".csv-plot.is-zoomable") && recordsPatternZoomRange) {
+      recordsPatternZoomRange = null;
+      renderRecordsPatterns({showPanel: true});
+    }
+  });
+  $("records-pattern-plot")?.addEventListener("pointerleave", () => { if (!recordsPatternBrush?.dragging) hideRecordsPlotHover(); });
+  $("records-pattern-plot")?.addEventListener("keydown", event => {
+    const svg = event.target.closest?.(".csv-plot"), state = recordsActivePlot;
+    if (!svg || !state) return;
+    if (event.key === "Escape") { event.preventDefault(); return hideRecordsPlotHover(); }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const points = state.prepared.lines[0].points;
+    if (!points.length) return;
+    const delta = (event.key === "ArrowRight" ? 1 : -1) * (event.shiftKey ? 10 : 1);
+    let index;
+    if (state.zoomed && state.activePointIndex === -1) {
+      const firstInView = points.findIndex(([px]) => px >= state.xmin && px <= state.xmax);
+      index = firstInView >= 0 ? firstInView : 0;
+    } else {
+      index = Math.max(0, Math.min(points.length - 1, state.activePointIndex + delta));
+    }
+    drawRecordsPlotHover(svg, points[index][0], index);
   });
   $("records").addEventListener("change", event => {
     const id = event.target.dataset.select;

@@ -2525,7 +2525,7 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       aliasRows()[1].querySelector("[data-alias-list]").value = "1,2-dichloroethane\ncb\ncb";
       $("save-conventions").click(); for (let i = 0; i < 4; i++) await flush();
       const conventions = puts.filter(put => put.url.includes("local-catalog")).at(-1).body;
-      assert.deepEqual(conventions, {catalog: {notebook_prefixes: ["XY", "AB"], precursor_aliases: [{label: "Compound A12 (CA12)", aliases: ["CA12", "PA12"]}, {label: "A=B, C", aliases: ["1,2-dichloroethane", "cb"]}], translations: {}}, revision: "abc"});
+      assert.deepEqual(conventions, {catalog: {notebook_prefixes: ["XY", "AB"], precursor_aliases: [{label: "Compound A12 (CA12)", aliases: ["CA12", "PA12"]}, {label: "A=B, C", aliases: ["1,2-dichloroethane", "cb"]}], solvent_aliases: [], translations: {}}, revision: "abc"});
       assert.equal($("conventions-dialog").open, false);
       assert.ok(writes !== undefined);
     } finally { env.dom.window.close(); }
@@ -4035,6 +4035,118 @@ async function boot({savedLanguage, savedTheme, savedProject, savedOrder, system
       assert.equal(listBar.classList.contains("has-selection"), false);
 
       // Zero inline style attributes across entire DOM
+      assert.equal(w.document.querySelector("[style]"), null, "No inline style attributes anywhere in DOM");
+    } finally { env.dom.window.close(); }
+  }
+  {
+    // Solvent aliases UI + Records Pattern Viewer (overlay/stack, card grid, live filter, condition jump, zero inline styles)
+    const previewCalls = [];
+    let savedLocalCatalog = null;
+    const xrdA = {id: "f-xrd-a", name: "scan_a.csv", kind: "XRD", size: 2048};
+    const xrdB = {id: "f-xrd-b", name: "scan_b.csv", kind: "XRD", size: 2048};
+    const temA = {id: "f-tem-a", name: "micro_a.png", kind: "TEM", size: 4096};
+    const rowsData = [
+      sample("PAT-001", {experiment_no: "PAT-001", precursor: "Salt A", solvent: "ODE", solvents: ["ODE"], ligand: "", temperature: 220, duration: 30, files: [xrdA, temA]}),
+      sample("PAT-002", {experiment_no: "PAT-002", precursor: "Salt A", solvent: "octadecene", solvents: ["octadecene"], ligand: "", temperature: 240, duration: 60, files: [xrdB]}),
+      sample("PAT-003", {experiment_no: "PAT-003", precursor: "Salt B", solvent: "oleicacide", solvents: ["oleicacide"], ligand: "", temperature: 200, duration: 15, files: []}),
+      sample("PAT-004", {experiment_no: "PAT-004", precursor: "Salt B", solvent: "octadecane", solvents: ["octadecane"], ligand: "", temperature: 210, duration: 20, files: []})
+    ];
+    const reply = (status, body) => ({ok: status < 300, status, json: async () => structuredClone(body)});
+    const env = await boot({
+      extraRows: rowsData,
+      readHandler: catalog => reply(200, {
+        ...catalog,
+        conventions: {
+          ...catalog.conventions,
+          solvent_aliases: [
+            {label: "ODE", aliases: ["octadecene", "1-octadecene"]},
+            {label: "OA", aliases: ["oleic acid", "oleicacide"]}
+          ]
+        }
+      }),
+      previewHandler: url => {
+        previewCalls.push(url);
+        const shift = url.includes("f-xrd-b") ? 2 : 0;
+        return reply(200, {
+          labels: ["2theta", "intensity"],
+          columns: ["2theta", "intensity"],
+          numeric_columns: [0, 1],
+          x_column: 0,
+          y_column: 1,
+          points: [[10, 5 + shift], [20, 40 + shift], [30, 120 + shift * 5], [40, 20 + shift], [50, 80 + shift * 2]],
+          rows: [["2theta", "intensity"], ["10", "5"]],
+          truncated: false
+        });
+      },
+      settingsHandler: (url, init) => {
+        if (init?.method === "PUT") {
+          savedLocalCatalog = JSON.parse(init.body);
+          return reply(200, {catalog: savedLocalCatalog.catalog, revision: "rev2", active_prefixes: savedLocalCatalog.catalog.notebook_prefixes || []});
+        }
+        return reply(200, {
+          catalog: {notebook_prefixes: [], precursor_aliases: [], solvent_aliases: [{label: "ODE", aliases: ["octadecene"]}], translations: {}},
+          revision: "rev1",
+          active_prefixes: []
+        });
+      }
+    });
+    try {
+      const {$, w} = env;
+      // 1) Dashboard condition distribution merges ODE + octadecene and OA + oleicacide, keeping octadecane distinct
+      $("dashboard-condition-field").value = "solvent";
+      $("dashboard-condition-field").dispatchEvent(new w.Event("change", {bubbles: true}));
+      await flush();
+      const condLabels = [...$("dashboard-condition-rows").querySelectorAll(".condition-filter")].map(b => b.textContent.trim());
+      assert.ok(condLabels.includes("ODE"), "ODE canonical group present");
+      assert.ok(condLabels.includes("OA"), "OA canonical group present");
+      assert.ok(condLabels.includes("octadecane"), "octadecane stays distinct from ODE");
+      assert.equal(condLabels.includes("octadecene"), false, "octadecene merged into ODE");
+      assert.equal(condLabels.includes("oleicacide"), false, "oleicacide merged into OA");
+      assert.equal(previewCalls.length, 0, "Zero preview requests before Pattern Viewer opens");
+
+      // 2) Condition row quick pattern button jumps straight to filtered records with Pattern Viewer open
+      const odePatternBtn = [...$("dashboard-condition-rows").querySelectorAll("[data-condition-patterns]")].find(b => b.dataset.conditionPatterns === "ODE");
+      assert.ok(odePatternBtn, "Condition row has quick view-patterns button");
+      odePatternBtn.click();
+      for (let i = 0; i < 6; i++) await flush();
+      assert.equal($("records-pattern-panel").hidden, false, "Pattern Viewer opens from condition row shortcut");
+      assert.ok(previewCalls.length >= 2, "Loaded XRD previews for ODE + octadecene filtered samples");
+      assert.ok($("records-pattern-plot").querySelector("svg.csv-plot"), "Overlay/stack SVG plot rendered");
+      const legendText = $("records-pattern-legend").textContent;
+      assert.ok(legendText.includes("PAT-001") && legendText.includes("PAT-002"), "Both ODE and octadecene XRD curves appear in legend");
+      assert.ok($("records-pattern-plot").querySelectorAll("polyline").length >= 2, "ODE and octadecene XRD curves plotted");
+      assert.ok($("records-pattern-controls").querySelector("[data-records-export-svg]"), "SVG export button rendered");
+      assert.ok($("records-pattern-controls").querySelector("[data-records-export-png]"), "PNG export button rendered");
+
+      // 3) Switch to Card Grid mode and verify miniature SVG patterns render
+      $("records-pattern-mode").querySelector('[data-pattern-mode="grid"]').click();
+      for (let i = 0; i < 6; i++) await flush();
+      assert.equal($("records-pattern-grid-wrap").hidden, false);
+      assert.ok($("records-pattern-grid").querySelectorAll(".pattern-card").length >= 2);
+      assert.ok($("records-pattern-grid").querySelectorAll(".pattern-mini-svg").length >= 2);
+
+      // 4) Switch kind to TEM -> auto-grid with image preview, overlay disabled
+      const temBtn = $("records-pattern-kinds").querySelector('[data-pattern-kind="TEM"]');
+      assert.ok(temBtn, "TEM kind pill rendered");
+      temBtn.click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.equal($("records-pattern-mode").querySelector('[data-pattern-mode="overlay"]').disabled, true);
+      assert.equal($("records-pattern-grid").querySelectorAll(".pattern-card-img").length, 1);
+
+      // 5) Conventions dialog solvent aliases + load common solvent aliases preset
+      $("conventions-view").click();
+      for (let i = 0; i < 4; i++) await flush();
+      const beforeRows = $("conventions-solvent-aliases").querySelectorAll("[data-alias-row]").length;
+      assert.equal(beforeRows, 1);
+      $("load-common-solvent-aliases").click();
+      await flush();
+      const afterRows = $("conventions-solvent-aliases").querySelectorAll("[data-alias-row]").length;
+      assert.ok(afterRows > beforeRows, "Load common solvent aliases adds non-conflicting chemical presets");
+      $("save-conventions").click();
+      for (let i = 0; i < 4; i++) await flush();
+      assert.ok(savedLocalCatalog?.catalog?.solvent_aliases?.some(e => e.label === "OA" && e.aliases.includes("oleicacide")));
+
+      // 6) Zero inline style attributes across entire DOM even with Pattern Viewer active
       assert.equal(w.document.querySelector("[style]"), null, "No inline style attributes anywhere in DOM");
     } finally { env.dom.window.close(); }
   }

@@ -129,7 +129,30 @@
         </div>
         <p id="filter-error" class="inline-error" role="alert" hidden></p>
         <div id="chart-filter" class="chart-filter" hidden><span id="chart-filter-label"></span><button id="clear-chart-filter" class="quiet" data-i18n="清除此条件">清除此条件</button></div>
-        <div class="list-bar"><span id="result-count" aria-live="polite" data-i18n="正在读取实验记录…">正在读取实验记录…</span><div><span id="selection-count"></span><button id="select-visible" class="quiet" data-i18n="全选筛选样品">全选筛选样品</button><button id="clear-selection" class="quiet" hidden data-i18n="清空选择">清空选择</button><button id="bulk-edit" disabled data-i18n="批量编辑">批量编辑</button><a id="share-selected" class="button" hidden target="_blank" rel="noopener" data-i18n="导出所选实验包">导出所选实验包</a><button id="compare" disabled data-i18n="对比条件">对比条件</button></div></div>
+        <div class="list-bar"><span id="result-count" aria-live="polite" data-i18n="正在读取实验记录…">正在读取实验记录…</span><div><span id="selection-count"></span><button id="toggle-records-patterns" aria-expanded="false" aria-controls="records-pattern-panel"><svg class="icon" aria-hidden="true"><use href="#i-peaks"/></svg><span data-i18n="查看数据图">查看数据图</span><b id="records-pattern-count" class="pattern-btn-count"></b></button><button id="select-visible" class="quiet" data-i18n="全选筛选样品">全选筛选样品</button><button id="clear-selection" class="quiet" hidden data-i18n="清空选择">清空选择</button><button id="bulk-edit" disabled data-i18n="批量编辑">批量编辑</button><a id="share-selected" class="button" hidden target="_blank" rel="noopener" data-i18n="导出所选实验包">导出所选实验包</a><button id="compare" disabled data-i18n="对比条件">对比条件</button></div></div>
+        <section id="records-pattern-panel" class="records-pattern-panel" aria-labelledby="records-pattern-title" hidden>
+          <div class="records-pattern-header">
+            <div class="records-pattern-heading"><h3 id="records-pattern-title" data-i18n="筛选数据图预览">筛选数据图预览</h3><span id="records-pattern-summary" class="muted"></span></div>
+            <div class="records-pattern-toolbar">
+              <div id="records-pattern-scope" class="preview-switch" role="group" data-i18n-aria-label="预览范围" hidden><button type="button" data-pattern-scope="filtered" aria-pressed="true" data-i18n="当前筛选">当前筛选</button><button type="button" data-pattern-scope="selected" aria-pressed="false" data-i18n="仅已勾选">仅已勾选</button></div>
+              <div id="records-pattern-mode" class="preview-switch" role="group" data-i18n-aria-label="视图模式"><button type="button" data-pattern-mode="overlay" aria-pressed="true" data-i18n="叠加对比">叠加对比</button><button type="button" data-pattern-mode="grid" aria-pressed="false" data-i18n="卡片网格">卡片网格</button></div>
+              <button type="button" id="close-records-patterns" class="icon-button" data-i18n-aria-label="关闭" aria-label="关闭">×</button>
+            </div>
+          </div>
+          <div id="records-pattern-kinds" class="records-pattern-kinds" role="group" data-i18n-aria-label="数据类型"></div>
+          <div id="records-pattern-overlay-wrap" class="records-pattern-overlay-wrap">
+            <div id="records-pattern-controls" class="overlay-controls records-pattern-controls"></div>
+            <div id="records-pattern-notices"></div>
+            <div id="records-pattern-plot" class="records-pattern-plot" aria-live="polite"></div>
+            <div id="records-pattern-samples" class="records-pattern-samples"></div>
+            <div id="records-pattern-legend" class="records-pattern-legend"></div>
+          </div>
+          <div id="records-pattern-grid-wrap" class="records-pattern-grid-wrap" hidden>
+            <div id="records-pattern-grid" class="records-pattern-grid" aria-live="polite"></div>
+            <div id="records-pattern-pager" class="records-pattern-pager" hidden></div>
+          </div>
+          <p id="records-pattern-empty" class="records-pattern-empty" hidden></p>
+        </section>
         <div class="table-scroll catalog-table-scroll"><table class="records-table"><thead><tr><th class="check-cell"><span class="sr-only" data-i18n="选择实验">选择实验</span></th><th data-i18n="实验编号 / 样品">实验编号 / 样品</th><th class="col-precursor" data-i18n="前驱体">前驱体</th><th class="col-temperature"><span data-i18n="温度">温度</span> <small>°C</small></th><th class="col-duration"><span data-i18n="时间">时间</span> <small>min</small></th><th class="col-materials" data-i18n="溶剂 / 配体">溶剂 / 配体</th><th data-i18n="数据附件">数据附件</th><th data-i18n="记录状态">记录状态</th><th><span class="sr-only" data-i18n="打开详情">打开详情</span></th></tr></thead><tbody id="records"></tbody></table></div>
         <div id="empty-state" class="empty" hidden><svg class="empty-icon"><use href="#i-flask"/></svg><h3 id="empty-title"></h3><p id="empty-message"></p><button id="empty-new" class="primary" data-i18n="新建第一条实验">新建第一条实验</button></div>
         <p class="filter-note" data-i18n="筛选时仅显示匹配的样品；导出包含折叠组内的匹配记录。">筛选时仅显示匹配的样品；导出包含折叠组内的匹配记录。</p><div class="table-footer"><span data-i18n="— 表示尚未记录；0 是有效实验数值。">— 表示尚未记录；0 是有效实验数值。</span><span data-i18n="展开实验后勾选 2–6 条样品，可并排比较条件。">展开实验后勾选 2–6 条样品，可并排比较条件。</span></div>
@@ -428,6 +451,7 @@
       <p id="conventions-error" class="inline-error" role="alert" hidden></p>
       <section class="settings-section"><h3><label for="conventions-prefixes" data-i18n="编号前缀">编号前缀</label></h3><p class="field-help" data-i18n="这些前缀的编号中，实验本第 1 册写作 1 或 I 都视为同一册，例如 AB-1-079 与 AB-I-079。多个前缀用逗号或空格分隔。">这些前缀的编号中，实验本第 1 册写作 1 或 I 都视为同一册，例如 AB-1-079 与 AB-I-079。多个前缀用逗号或空格分隔。</p><input id="conventions-prefixes" autocomplete="off" spellcheck="false" maxlength="1200"></section>
       <section class="settings-section"><h3 data-i18n="前驱体别名">前驱体别名</h3><p class="field-help" data-i18n="每组一个显示名称，别名每行一个。只影响显示、筛选和排序（按列出的顺序），保存的原值不变。">每组一个显示名称，别名每行一个。只影响显示、筛选和排序（按列出的顺序），保存的原值不变。</p><div id="conventions-aliases" class="alias-rows"></div><button type="button" id="add-alias-row" data-i18n="添加一组别名">添加一组别名</button></section>
+      <section class="settings-section"><h3 data-i18n="溶剂 / 配体别名">溶剂 / 配体别名</h3><p class="field-help" data-i18n="每组一个显示名称，别名每行一个。只影响显示、筛选和排序（按列出的顺序），保存的原值不变。">每组一个显示名称，别名每行一个。只影响显示、筛选和排序（按列出的顺序），保存的原值不变。</p><div id="conventions-solvent-aliases" class="alias-rows"></div><div class="workflow-actions"><button type="button" id="add-solvent-alias-row" data-i18n="添加一组别名">添加一组别名</button><button type="button" id="load-common-solvent-aliases" data-i18n="载入常见溶剂别名">载入常见溶剂别名</button></div></section>
       <section class="settings-section"><h3><label for="conventions-translations" data-i18n="英文标签与备注译法（高级）">英文标签与备注译法（高级）</label></h3><p class="field-help" data-i18n="JSON 格式，包含 en、categories、datasetTitles、noteLines 和 noteRules。备注规则使用 JavaScript 正则表达式，保存前会检查。">JSON 格式，包含 en、categories、datasetTitles、noteLines 和 noteRules。备注规则使用 JavaScript 正则表达式，保存前会检查。</p><textarea id="conventions-translations" class="code-input" rows="10" spellcheck="false"></textarea></section>
     </div>
     <div class="dialog-footer workflow-actions"><button id="cancel-conventions" data-i18n="取消">取消</button><button id="save-conventions" class="primary" data-i18n="保存约定">保存约定</button></div>
