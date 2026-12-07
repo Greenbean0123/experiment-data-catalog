@@ -2471,7 +2471,7 @@ function initialize() {
 
       const samplesBox = $("records-pattern-samples");
       const batchNav = totalBatches > 1
-        ? `<button type="button" class="quiet" data-pattern-batch="-1" ${recordsPatternBatch === 0 ? "disabled" : ""}>${escape(t("上一批"))}</button><span>${escape(t("第 {page} / {total} 页", {page: recordsPatternBatch + 1, total: totalBatches}))}</span><button type="button" class="quiet" data-pattern-batch="1" ${recordsPatternBatch + 1 >= totalBatches ? "disabled" : ""}>${escape(t("下一批"))}</button>`
+        ? `<span class="pattern-batch-nav"><button type="button" class="quiet" data-pattern-batch="-1" ${recordsPatternBatch === 0 ? "disabled" : ""}>${escape(t("上一批"))}</button><span>${escape(t("第 {page} / {total} 页", {page: recordsPatternBatch + 1, total: totalBatches}))}</span><button type="button" class="quiet" data-pattern-batch="1" ${recordsPatternBatch + 1 >= totalBatches ? "disabled" : ""}>${escape(t("下一批"))}</button></span>`
         : "";
       samplesBox.innerHTML = batchItems.map(({record, textFiles, chosen}) => {
         const slot = recordsPatternSlots.get(chosen.id);
